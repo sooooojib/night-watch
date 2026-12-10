@@ -1,0 +1,155 @@
+"""Compiling a spoken ruleset into executable rules with an LLM (OpenAI-compatible chat API).
+
+Configuration (environment variables):
+  LLM_API_KEY   API key (falls back to GEMINI_API_KEY)
+  LLM_BASE_URL  OpenAI-compatible base URL (default: Google Gemini's OpenAI endpoint)
+  LLM_MODELS    comma-separated models, tried in order (each has its own rate-limit quota)
+"""
+import asyncio
+import json
+import os
+import re
+import time
+
+import httpx
+
+from keywords import DECISIONS, OPERATORS, REASONS
+from prompt import SYSTEM_PROMPT
+
+BASE_URL = os.environ.get("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai").rstrip("/")
+API_KEY = os.environ.get("LLM_API_KEY") or os.environ.get("GEMINI_API_KEY", "")
+MODELS = [m.strip() for m in os.environ.get(
+    "LLM_MODELS", "gemini-2.5-flash,gemini-2.5-flash-lite,gemini-2.0-flash").split(",") if m.strip()]
+COMPILE_BUDGET_S = float(os.environ.get("COMPILE_BUDGET_S", "6.5"))  # must stay under the 8 s limit
+
+_cache = {}      # rule text -> compiled {"when", "then", "stop"}
+_inflight = {}   # frozenset of texts -> Future (dedupes concurrent compiles of the same texts)
+_client = None
+
+
+class CompileError(Exception):
+    pass
+
+
+def _http():
+    global _client
+    if _client is None:
+        _client = httpx.AsyncClient(timeout=httpx.Timeout(10.0))
+    return _client
+
+
+# ---------------------------------------------------------------------------
+# Checking the LLM's output
+# ---------------------------------------------------------------------------
+def _valid_fact(name):
+    return isinstance(name, str) and (
+        name.startswith("event.") or name.startswith("f.") or name.startswith("undefined.")
+        or name.startswith("account.") or name.startswith("txn.") or name.startswith("counterparty."))
+
+
+def _check_condition(c, depth=0):
+    if not isinstance(c, dict) or depth > 8:
+        return False
+    if "all" in c or "any" in c:
+        kids = c.get("all", c.get("any"))
+        return isinstance(kids, list) and all(_check_condition(k, depth + 1) for k in kids)
+    if "not" in c:
+        return _check_condition(c["not"], depth + 1)
+    if not _valid_fact(c.get("fact")) or c.get("op") not in OPERATORS:
+        return False
+    op, v = c["op"], c.get("value")
+    if op in ("in", "not_in", "contains_any") and not isinstance(v, list):
+        return False
+    return True
+
+
+def _check_rule(r):
+    then = r.get("then")
+    return (isinstance(r, dict) and _check_condition(r.get("when"))
+            and isinstance(then, dict) and then.get("decision") in DECISIONS
+            and then.get("reason") in REASONS and isinstance(r.get("stop"), bool)
+            and isinstance(then.get("freeze", False), bool))
+
+
+def _parse_json(text):
+    text = text.strip()
+    m = re.search(r"\{.*\}", text, re.S)
+    if not m:
+        raise ValueError("no JSON")
+    return json.loads(m.group(0))
+
+
+# ---------------------------------------------------------------------------
+# Calling the LLM
+# ---------------------------------------------------------------------------
+async def _ask_llm(rules, model, timeout):
+    """rules: list of {"id", "text"}. Returns {id: compiled} or raises."""
+    user = "Compile these rules. Return {\"rules\": [...]} with one entry per id.\n" + json.dumps(
+        [{"id": r["id"], "text": r["text"]} for r in rules], ensure_ascii=False)
+    body = {
+        "model": model,
+        "temperature": 0,
+        "response_format": {"type": "json_object"},
+        "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}],
+    }
+    if model.startswith("gemini-2.5"):
+        body["reasoning_effort"] = os.environ.get("LLM_REASONING", "low")
+    resp = await _http().post(f"{BASE_URL}/chat/completions", json=body, timeout=timeout,
+                              headers={"Authorization": f"Bearer {API_KEY}"})
+    resp.raise_for_status()
+    content = resp.json()["choices"][0]["message"]["content"]
+    out = _parse_json(content)
+    compiled = {}
+    for r in out.get("rules", []):
+        if isinstance(r, dict) and _check_rule(r):
+            compiled[r.get("id")] = {
+                "when": r["when"],
+                "then": {"decision": r["then"]["decision"], "reason": r["then"]["reason"],
+                         "freeze": bool(r["then"].get("freeze", False))},
+                "stop": r["stop"],
+            }
+    missing = [r["id"] for r in rules if r["id"] not in compiled]
+    if missing:
+        raise ValueError(f"LLM output missing/invalid for {missing}")
+    return compiled
+
+
+async def _compile_texts(rules):
+    """Compile rules whose text is not cached yet. Tries each model until the budget runs out."""
+    deadline = time.monotonic() + COMPILE_BUDGET_S
+    last_err = None
+    attempt = 0
+    while time.monotonic() < deadline - 0.3:
+        model = MODELS[attempt % len(MODELS)]
+        attempt += 1
+        try:
+            compiled = await _ask_llm(rules, model, timeout=max(0.5, deadline - time.monotonic()))
+            for r in rules:
+                _cache[r["text"]] = compiled[r["id"]]
+            return
+        except Exception as e:  # rate limit, timeout, bad output -> next model
+            last_err = e
+            print(f"[compile] {model} failed: {e!r}", flush=True)
+    raise CompileError(str(last_err))
+
+
+async def compile_ruleset(ruleset):
+    """Spoken ruleset -> {"default", "rules": [enabled compiled rules sorted], "facts": [names read]}."""
+    enabled = [r for r in ruleset.get("rules", []) if r.get("enabled")]
+    todo = [r for r in enabled if r["text"] not in _cache]
+    if todo:
+        if not API_KEY:
+            raise CompileError("no LLM API key configured")
+        key = frozenset(r["text"] for r in todo)
+        fut = _inflight.get(key)
+        if fut is None:
+            fut = asyncio.ensure_future(_compile_texts(todo))
+            _inflight[key] = fut
+            fut.add_done_callback(lambda _f: _inflight.pop(key, None))
+        await asyncio.shield(fut)
+
+    compiled = []
+    for r in sorted(enabled, key=lambda r: (r["priority"], r["id"])):
+        c = _cache[r["text"]]
+        compiled.append({"id": r["id"], "when": c["when"], "then": c["then"], "stop": c["stop"]})
+    return {"default": ruleset["default"], "rules": compiled}
