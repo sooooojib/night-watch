@@ -5,6 +5,7 @@ Configuration (environment variables):
   LLM_BASE_URL  OpenAI-compatible base URL of the primary (default: Google Gemini's OpenAI endpoint)
   LLM_MODELS    comma-separated primary models, tried in order (each has its own rate-limit quota)
   GROQ_API_KEY  optional backup provider (Groq, OpenAI-compatible); GROQ_MODELS to choose its models
+  COMPILE_MODE  parser_first (default) or llm_first
 """
 import asyncio
 import json
@@ -34,6 +35,10 @@ GROQ_MODELS = [m.strip() for m in os.environ.get(
 _primary = [(BASE_URL, API_KEY, m) for m in MODELS] if API_KEY else []
 _backup = [(GROQ_URL, GROQ_KEY, m) for m in GROQ_MODELS] if GROQ_KEY else []
 TARGETS = _primary + _backup
+
+# parser_first (default): hand-written parser first, LLM only for rules it is unsure about (saves quota).
+# llm_first: LLM first, parser only as fallback.
+COMPILE_MODE = os.environ.get("COMPILE_MODE", "parser_first")
 
 COMPILE_BUDGET_S = float(os.environ.get("COMPILE_BUDGET_S", "6.5"))  # must stay under the 8 s limit
 
@@ -213,6 +218,14 @@ async def compile_ruleset(ruleset):
     """Spoken ruleset -> {"default", "rules": [enabled compiled rules sorted], "facts": [names read]}."""
     enabled = [r for r in ruleset.get("rules", []) if r.get("enabled")]
     todo = [r for r in enabled if r["text"] not in _cache]
+    if todo and COMPILE_MODE == "parser_first":
+        # The free LLM quota is small: let the parser take every rule it is sure about,
+        # and send only the rest to the LLM.
+        for r in todo:
+            parsed = parse_rule(r["text"])
+            if parsed:
+                _cache[r["text"]] = parsed
+        todo = [r for r in todo if r["text"] not in _cache]
     if todo:
         key = frozenset(r["text"] for r in todo)
         fut = _inflight.get(key)
