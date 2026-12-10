@@ -40,7 +40,7 @@ TARGETS = _primary + _backup
 # llm_first: LLM first, parser only as fallback.
 COMPILE_MODE = os.environ.get("COMPILE_MODE", "parser_first")
 
-COMPILE_BUDGET_S = float(os.environ.get("COMPILE_BUDGET_S", "6.5"))  # must stay under the 8 s limit
+COMPILE_BUDGET_S = float(os.environ.get("COMPILE_BUDGET_S", "6.0"))  # must stay under the 8 s limit
 
 _cache = {}      # rule text -> compiled {"when", "then", "stop"}
 _inflight = {}   # frozenset of texts -> Future (dedupes concurrent compiles of the same texts)
@@ -419,8 +419,8 @@ async def finish_ruleset(ruleset):
     Returns the complete compiled ruleset, or None if some rules still could not be compiled."""
     end = time.monotonic() + BACKGROUND_S
     for _ in range(2):  # a couple of tries only: the free LLM quota must last the whole judging window
-        if time.monotonic() >= end - 1:
-            break
+        if time.monotonic() >= end - 1 or not _available_targets():
+            break  # out of time, or no LLM to ask (none configured / all rate-limited): don't make payments wait
         await _compile_missing(ruleset, min(COMPILE_BUDGET_S * 2, end - time.monotonic()), BACKGROUND_PER_CALL_S)
         built, missing = _build(ruleset)
         if not missing:

@@ -41,7 +41,7 @@ POST /decide ─▶ parse JSON ─▶ validate ─▶ find night ─▶ duplicat
 - **AI rule compiler:** rule texts are compiled once per text (cache). Because the free Gemini quota is small
   (about 20 requests per model per day), the default `COMPILE_MODE=parser_first` lets the hand-written parser
   compile every rule it is sure about, and only the rules it is unsure about go to Gemini, in parallel chunks with
-  a 6.5 s budget inside the 8 s limit. If a model is rate-limited or busy, the next Gemini model is tried (each has
+  a 6 s budget inside the 8 s limit. If a model is rate-limited or busy, the next Gemini model is tried (each has
   its own quota), then Groq. Every compiled rule is checked: a feature with a window (e.g. 15 minutes) is only
   accepted if the text says that many minutes. Since the expected answer is always ACK (Rule Language §1.8), we
   never send 422: if some rules are not compiled within the budget, we ACK with the rules that did compile and keep

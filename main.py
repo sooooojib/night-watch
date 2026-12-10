@@ -56,6 +56,15 @@ def payload_key(ev):
     return json.dumps(out, sort_keys=True, ensure_ascii=False)
 
 
+def documented(ev):
+    """The event with only the top-level fields the spec lists for its type. Undocumented fields "may appear on
+    any event. Ignore them." (Problem Statement 7.2) - so they must not feed features or facts either."""
+    keep = {"session_id", "seq", "type", "ts", "received_at"} | set(SCHEMA[ev["type"]])
+    if ev["type"] in ("TRANSFER", "MFS_CASHOUT"):
+        keep.add("memo")
+    return {k: v for k, v in ev.items() if k in keep}
+
+
 def _pick(obj, keys):
     return {k: obj.get(k) for k in keys} if isinstance(obj, dict) else obj
 
@@ -127,7 +136,7 @@ async def decide(request: Request):
         return error("STALE_SEQ", 409)  # the night already moved past this seq without it
 
     fut = asyncio.get_running_loop().create_future()
-    night.pending[seq] = (ev, key, fut, time.monotonic())
+    night.pending[seq] = (documented(ev), key, fut, time.monotonic())
     # The pump runs on its own, so this request is answered as soon as ITS event is done,
     # not after every later event the pump goes on to process.
     spawn(pump(night))
@@ -161,7 +170,7 @@ async def pump(night):
     arm_gap_timer(night)
 
 
-REPLY_BY_S = 7.0  # answer well inside the grader's 8 s
+REPLY_BY_S = 6.0  # answer well inside the grader's 8 s (leaves 2 s for the network)
 
 
 async def wait_for_rules(night, ev, arrived):
