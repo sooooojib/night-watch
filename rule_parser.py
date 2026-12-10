@@ -195,7 +195,7 @@ def extract_op(a, ctx):
 
 
 def window(a):
-    m = re.search(r"(?:in the |in the last |within the )?(\d+) minutes? before", a)
+    m = re.search(r"(\d+) (?:minutes?|mins?) (?:before|preceding|prior to|leading up to|ahead of|up to)", a)
     return int(m.group(1)) if m else None
 
 
@@ -382,6 +382,8 @@ def parse_atom(a, ctx):
 def _generic_atom(a, ctx):
     op, value, rest = extract_op(a, ctx)
     fact = identify_fact(rest + " " + a)
+    if fact.startswith("undefined.") and window(a) is None and re.search(r"\b\d+ ?(?:minutes?|mins?)\b", a):
+        raise Unsure("a window we could not read")  # let the LLM decide instead of guessing 'undefined'
     if fact in ("counterparty.mins_since_beneficiary_add", "f.mins_since_sim_swap", "f.mins_since_reset",
                 "f.mins_since_device_change", "f.mins_since_fail", "f.mins_since_login", "f.mins_since_out") \
             and op not in ("gt", "gte", "lt", "lte", "is_missing", "eq", "neq", "in", "not_in"):

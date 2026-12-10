@@ -49,7 +49,35 @@ def payload_key(ev):
         out[name] = v
     if ev["type"] in ("TRANSFER", "MFS_CASHOUT"):
         out["memo"] = ev.get("memo")
+    if ev["type"] == "SESSION_START":
+        out["config"] = _doc_config(ev["config"])
+    if ev["type"] == "RULES_UPDATE":
+        out["rules"] = _doc_ruleset(ev["rules"])
     return json.dumps(out, sort_keys=True, ensure_ascii=False)
+
+
+def _pick(obj, keys):
+    return {k: obj.get(k) for k in keys} if isinstance(obj, dict) else obj
+
+
+def _doc_ruleset(rs):
+    if not isinstance(rs, dict):
+        return rs
+    rules = rs.get("rules")
+    if isinstance(rules, list):
+        rules = [_pick(r, ("id", "priority", "enabled", "text")) for r in rules]
+    return {"version": rs.get("version"), "default": _pick(rs.get("default"), ("decision", "reason")),
+            "rules": rules}
+
+
+def _doc_config(cfg):
+    out = _pick(cfg, ("night_start", "night_end", "hold_capacity_per_hour", "gap_timeout_ms"))
+    accounts = cfg.get("accounts")
+    if isinstance(accounts, list):
+        accounts = [_pick(a, ("account_id", "customer_id", "balance")) for a in accounts]
+    out["accounts"] = accounts
+    out["rules"] = _doc_ruleset(cfg.get("rules"))
+    return out
 
 
 @app.post("/decide")

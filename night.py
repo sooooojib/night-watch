@@ -12,6 +12,19 @@ from validation import parse_ts
 ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
 
 
+def with_stand_ins(compiled, missing, rules, previous):
+    """While a new rule is still compiling, keep the previous ruleset's rule with the same id in its
+    place (the desk usually restates a rule under the same id), so the night never loses a working rule.
+    The complete new ruleset replaces this as soon as the background compile finishes."""
+    old = {r["id"]: r for r in previous.get("rules", [])}
+    stand_ins = [old[i] for i in missing if i in old]
+    if not stand_ins:
+        return compiled
+    prio = {r["id"]: (r["priority"], r["id"]) for r in rules.get("rules", [])}
+    merged = sorted(compiled["rules"] + stand_ins, key=lambda r: prio.get(r["id"], (0, r["id"])))
+    return {"default": compiled["default"], "rules": merged}
+
+
 class Night:
     def __init__(self, session_id, config):
         self.session_id = session_id
@@ -52,7 +65,8 @@ class Night:
                 # The expected answer is always ACK (Rule Language 1.8), so we never send 422: we use
                 # every rule that compiled in time and finish the rest in the background.
                 self.rules_gen += 1
-                self.ruleset, missing = await compile_ruleset(rules, budget)
+                compiled, missing = await compile_ruleset(rules, budget)
+                self.ruleset = with_stand_ins(compiled, missing, rules, self.ruleset)
                 if missing:
                     print(f"[{self.session_id}] seq {ev['seq']} not compiled yet: {missing}", flush=True)
                     self._bg = asyncio.ensure_future(self._finish_rules(rules, self.rules_gen))
