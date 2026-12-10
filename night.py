@@ -1,12 +1,13 @@
 """One simulated night: ledger, history, decision pipeline (Problem Statement Section 10)."""
-from compiler import CompileError, compile_ruleset
+import asyncio
+
+from compiler import compile_ruleset, finish_ruleset
 from features import compute_builtin, compute_feature, get_path
 from keywords import BUILTIN_FACTS, ECHO_FACTS, FEATURES, IN_TYPES, OUT_TYPES
 from rules import facts_read, run_rules
 from validation import parse_ts
 
 ACK = {"decision": "ACK", "reason_codes": ["NONE"], "matched_rules": [], "actions": []}
-COMPILE_FAILED = (422, {"error": "COMPILATION_FAILED"})
 
 
 class Night:
@@ -26,6 +27,9 @@ class Night:
         self.ruleset = {"default": config["rules"].get("default", {"decision": "APPROVE", "reason": "NONE"}),
                         "rules": []}
 
+        self.rules_gen = 0       # bumped by every ruleset, so a late background compile can't revive an old one
+        self._bg = None
+
         # Ordering state (used by main.py)
         self.next_seq = 1
         self.done = {}      # seq -> (payload_key, status, body)
@@ -42,11 +46,13 @@ class Night:
         try:
             if etype in ("SESSION_START", "RULES_UPDATE"):
                 rules = ev["config"]["rules"] if etype == "SESSION_START" else ev["rules"]
-                try:
-                    self.ruleset = await compile_ruleset(rules)
-                except CompileError as e:
-                    print(f"[{self.session_id}] seq {ev['seq']} compile failed: {e}", flush=True)
-                    return COMPILE_FAILED
+                # The expected answer is always ACK (Rule Language 1.8), so we never send 422: we use
+                # every rule that compiled in time and finish the rest in the background.
+                self.rules_gen += 1
+                self.ruleset, missing = await compile_ruleset(rules)
+                if missing:
+                    print(f"[{self.session_id}] seq {ev['seq']} not compiled yet: {missing}", flush=True)
+                    self._bg = asyncio.ensure_future(self._finish_rules(rules, self.rules_gen))
                 return 200, dict(ACK)
             if etype == "ANALYST_VERDICT":
                 self._verdict(ev)
@@ -59,6 +65,13 @@ class Night:
         finally:
             self.history.append((t, ev))
             self.by_seq[ev["seq"]] = ev
+
+    async def _finish_rules(self, rules, gen):
+        """Background: switch on the rest of the ruleset as soon as it compiles (if still the live one)."""
+        full = await finish_ruleset(rules)
+        if full is not None and self.rules_gen == gen:
+            self.ruleset = full
+            print(f"[{self.session_id}] ruleset completed in the background", flush=True)
 
     # ------------------------------------------------------------------
     def _money_in(self, ev):

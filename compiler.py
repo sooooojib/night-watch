@@ -113,6 +113,27 @@ def _check_rule(r):
             and isinstance(then.get("freeze", False), bool))
 
 
+def _facts_in(c):
+    if "all" in c or "any" in c:
+        for k in c.get("all", c.get("any")):
+            yield from _facts_in(k)
+    elif "not" in c:
+        yield from _facts_in(c["not"])
+    else:
+        yield c["fact"]
+
+
+def windows_match(compiled, text):
+    """A feature with a window (f.senders_15m, f.out_sum_30m_inc) is only accepted if the rule text
+    says that many minutes. Catches a compiler picking the wrong window (e.g. 60 for "15 minutes")."""
+    low = text.lower()
+    for fact in _facts_in(compiled["when"]):
+        m = re.fullmatch(r"f\..*?_(\d+)m(?:_inc)?", fact)
+        if m and not re.search(rf"\b{m.group(1)}\s*-?\s*minute", low):
+            return False
+    return True
+
+
 def _parse_json(text):
     text = text.strip()
     m = re.search(r"\{.*\}", text, re.S)
@@ -143,9 +164,11 @@ async def _ask_llm(rules, target, timeout):
     resp.raise_for_status()
     content = resp.json()["choices"][0]["message"]["content"]
     out = _parse_json(content)
+    texts = {r["id"]: r["text"] for r in rules}
     compiled = {}
     for r in out.get("rules", []):
-        if isinstance(r, dict) and _check_rule(r):
+        if isinstance(r, dict) and _check_rule(r) and r.get("id") in texts \
+                and windows_match(r, texts[r["id"]]):
             compiled[r.get("id")] = {
                 "when": r["when"],
                 "then": {"decision": r["then"]["decision"], "reason": r["then"]["reason"],
@@ -158,22 +181,33 @@ async def _ask_llm(rules, target, timeout):
     return compiled
 
 
-CHUNK = int(os.environ.get("COMPILE_CHUNK", "4"))  # rules per LLM request; chunks run in parallel
+CHUNK = int(os.environ.get("COMPILE_CHUNK", "2"))  # rules per LLM request; chunks run in parallel
 
 
-async def _compile_texts(rules):
-    """Compile uncached rules: split into small chunks compiled in parallel (faster than one big request)."""
-    deadline = time.monotonic() + COMPILE_BUDGET_S
+async def _compile_texts(rules, budget):
+    """Compile uncached rules: split into small chunks compiled in parallel (faster than one big request).
+    Never raises: rules that could not be compiled in time are simply not in the cache."""
+    deadline = time.monotonic() + budget
     chunks = [rules[i:i + CHUNK] for i in range(0, len(rules), CHUNK)]
-    await asyncio.gather(*(_compile_chunk(c, deadline, k) for k, c in enumerate(chunks)))
+    results = await asyncio.gather(*(_compile_chunk(c, deadline, k) for k, c in enumerate(chunks)),
+                                   return_exceptions=True)
+    for r in results:
+        if isinstance(r, Exception):
+            print(f"[compile] chunk not compiled in time: {type(r).__name__}: {str(r)[:120]}", flush=True)
 
 
-PER_CALL_S = float(os.environ.get("COMPILE_PER_CALL_S", "4.5"))  # one slow model must not eat the budget
+PER_CALL_S = float(os.environ.get("COMPILE_PER_CALL_S", "6.0"))  # one slow model must not eat the budget
+
+
+def _parse_checked(text):
+    """The hand-written parser's answer, or None if it is unsure or its windows don't match the text."""
+    parsed = parse_rule(text)
+    return parsed if parsed and windows_match(parsed, text) else None
 
 
 def _try_parser(rules):
     """Fallback: the hand-written parser. Succeeds only if it understands every rule of the chunk."""
-    parsed = {r["id"]: parse_rule(r["text"]) for r in rules}
+    parsed = {r["id"]: _parse_checked(r["text"]) for r in rules}
     if all(parsed.values()):
         for r in rules:
             _cache[r["text"]] = parsed[r["id"]]
@@ -187,9 +221,11 @@ async def _compile_chunk(rules, deadline, offset):
     if the parser is unsure too, keep trying models until the budget runs out."""
     last_err = None
     attempt = 0
-    parser_tried = not TARGETS
-    if parser_tried and _try_parser(rules):
-        return
+    if not TARGETS:  # no LLM configured: the parser is all we have
+        if _try_parser(rules):
+            return
+        raise CompileError("parser unsure and no LLM configured")
+    parser_tried = False
     while time.monotonic() < deadline - 0.3:
         target = TARGETS[attempt % len(TARGETS)]
         model = target[2]
@@ -214,15 +250,26 @@ async def _compile_chunk(rules, deadline, offset):
     raise CompileError(str(last_err))
 
 
-async def compile_ruleset(ruleset):
-    """Spoken ruleset -> {"default", "rules": [enabled compiled rules sorted], "facts": [names read]}."""
+def _build(ruleset):
+    """The compiled ruleset from the cache. Rules not compiled (yet) are left out."""
+    enabled = [r for r in ruleset.get("rules", []) if r.get("enabled")]
+    compiled = []
+    for r in sorted(enabled, key=lambda r: (r["priority"], r["id"])):
+        c = _cache.get(r["text"])
+        if c is not None:
+            compiled.append({"id": r["id"], "when": c["when"], "then": c["then"], "stop": c["stop"]})
+    missing = [r["id"] for r in enabled if r["text"] not in _cache]
+    return {"default": ruleset["default"], "rules": compiled}, missing
+
+
+async def _compile_missing(ruleset, budget):
     enabled = [r for r in ruleset.get("rules", []) if r.get("enabled")]
     todo = [r for r in enabled if r["text"] not in _cache]
     if todo and COMPILE_MODE == "parser_first":
         # The free LLM quota is small: let the parser take every rule it is sure about,
         # and send only the rest to the LLM.
         for r in todo:
-            parsed = parse_rule(r["text"])
+            parsed = _parse_checked(r["text"])
             if parsed:
                 _cache[r["text"]] = parsed
         todo = [r for r in todo if r["text"] not in _cache]
@@ -230,13 +277,34 @@ async def compile_ruleset(ruleset):
         key = frozenset(r["text"] for r in todo)
         fut = _inflight.get(key)
         if fut is None:
-            fut = asyncio.ensure_future(_compile_texts(todo))
+            fut = asyncio.ensure_future(_compile_texts(todo, budget))
             _inflight[key] = fut
             fut.add_done_callback(lambda _f: _inflight.pop(key, None))
-        await asyncio.shield(fut)
+        try:
+            await asyncio.wait_for(asyncio.shield(fut), timeout=budget + 0.5)
+        except asyncio.TimeoutError:
+            pass
 
-    compiled = []
-    for r in sorted(enabled, key=lambda r: (r["priority"], r["id"])):
-        c = _cache[r["text"]]
-        compiled.append({"id": r["id"], "when": c["when"], "then": c["then"], "stop": c["stop"]})
-    return {"default": ruleset["default"], "rules": compiled}
+
+async def compile_ruleset(ruleset):
+    """Spoken ruleset -> ({"default", "rules": [compiled rules, sorted]}, [ids not compiled yet]).
+    Never fails: within the time budget we compile what we can; the caller ACKs and can finish
+    the rest in the background with finish_ruleset()."""
+    await _compile_missing(ruleset, COMPILE_BUDGET_S)
+    return _build(ruleset)
+
+
+BACKGROUND_S = float(os.environ.get("COMPILE_BACKGROUND_S", "30"))
+
+
+async def finish_ruleset(ruleset):
+    """Keep compiling the rules that missed the deadline, for up to BACKGROUND_S seconds.
+    Returns the complete compiled ruleset, or None if some rules still could not be compiled."""
+    end = time.monotonic() + BACKGROUND_S
+    while time.monotonic() < end - 1:
+        await _compile_missing(ruleset, min(COMPILE_BUDGET_S * 2, end - time.monotonic()))
+        built, missing = _build(ruleset)
+        if not missing:
+            return built
+        await asyncio.sleep(1.0)
+    return None

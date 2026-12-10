@@ -104,10 +104,11 @@ def parse_group(s, ctx):
     m = re.match(r"it(?:'s| is) not the case that (.*)$", s)
     if m:
         return {"not": parse_group(m.group(1), ctx)}
-    m = re.match(r"(?:all of these|(?:two|three|four|five|six) things(?: come together)?|the following)\s*:\s*(.*)$", s)
+    m = re.match(r"(?:all of these|(?:two|three|four|five|six) things(?: come together)?|the following)"
+                 r"(?:\s+(?:are|is) true|\s+hold|\s+apply)?\s*:\s*(.*)$", s)
     if m:
         return {"all": [parse_group(p, ctx) for p in split_items(m.group(1))]}
-    m = re.match(r"any (?:one )?of these\s*:\s*(.*)$", s)
+    m = re.match(r"any (?:one )?of these(?:\s+(?:is|are) true|\s+holds?|\s+applies)?\s*:\s*(.*)$", s)
     if m:
         return {"any": [parse_group(p, ctx) for p in split_items(m.group(1))]}
     m = re.match(r"either (.*)$", s)
@@ -206,7 +207,7 @@ def identify_fact(a):
     """Map the remaining words of an atom to one keyword (or undefined.*)."""
     w = window(a)
     since = bool(re.search(r"minutes? ago|minutes? since|since the", a))
-    same_device = "same device" in a or "this device" in a
+    same_device = bool(re.search(r"\b(?:same|this|that) device\b", a))
     if re.search(r"risk score|score", a):
         return "undefined.score"
     if "sim" in a and ("swap" in a or "replaced" in a):
@@ -220,6 +221,8 @@ def identify_fact(a):
             return "f.mins_since_fail"
         if same_device:
             return "f.dev_fail_30m" if w == 30 else "undefined.dev_fail"
+        if "device" in a:
+            raise Unsure("failed logins and a device, but not clearly 'the same device'")
         if w == 25:
             return "f.failed_25m"
         if w in (20, 30, 45, 60):
@@ -333,8 +336,18 @@ def identify_fact(a):
     raise Unsure(f"unknown fact in {a!r}")
 
 
+# An explicit comparison ("equals the number 1", "is false") means the whole-phrase shortcuts below
+# (which assume "is true") must not be used.
+EXPLICIT = r"\b(?:the number|the string|equals|equal to|true|false|null)\b|IS_MISSING"
+
+
 def parse_atom(a, ctx):
     a = a.strip(" ,.;:")
+    bare = re.sub(r"(?:of these)?:?\s*\[.*?\]", " ", a)  # value lists are fine
+    if re.search(r"[:;]|\bof these\b", bare):
+        raise Unsure(f"unparsed group structure in {a!r}")
+    if re.search(EXPLICIT, a):
+        return _generic_atom(a, ctx)
     # Special whole-phrase facts
     if re.search(r"(a |to a )?payee (they|this customer|the customer) (has |have )?never paid before|new payee", a):
         neg = "not the case" in a
@@ -362,6 +375,10 @@ def parse_atom(a, ctx):
     if re.search(r"(place|city|district|where).*something other than the customer's usual", a):
         return {"fact": "txn.geo_is_home", "op": "eq", "value": False}
 
+    return _generic_atom(a, ctx)
+
+
+def _generic_atom(a, ctx):
     op, value, rest = extract_op(a, ctx)
     fact = identify_fact(rest + " " + a)
     if fact in ("counterparty.mins_since_beneficiary_add", "f.mins_since_sim_swap", "f.mins_since_reset",
