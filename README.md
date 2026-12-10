@@ -45,8 +45,11 @@ POST /decide ─▶ parse JSON ─▶ validate ─▶ find night ─▶ duplicat
   its own quota), then Groq. Every compiled rule is checked: a feature with a window (e.g. 15 minutes) is only
   accepted if the text says that many minutes. Since the expected answer is always ACK (Rule Language §1.8), we
   never send 422: if some rules are not compiled within the budget, we ACK with the rules that did compile and keep
-  compiling the rest in the background for up to 30 s, switching them on as soon as they are ready. `COMPILE_MODE=llm_first` asks Gemini first and uses the parser
-  only as a fallback.
+  compiling the rest in the background for up to 30 s, switching them on as soon as they are ready. Each AI call
+  gets at most 4 s, so a backup model still fits in the budget; valid rules from a partial AI answer are kept and
+  only the missing ones are asked again. While a restated rule is still compiling, the previous rule with the same
+  id stands in for it (a stand-in never freezes an account). `COMPILE_MODE=llm_first` asks Gemini first and uses
+  the parser only as a fallback.
 - **Combining several matched rules** (organisers' clarification, 10 Dec): the strictest decision wins
   (`DECLINE` > `HOLD` > `APPROVE`); `reason_codes` holds the reasons of only the matched rules whose decision is
   that winning decision, in evaluation order, without repeats; `matched_rules` lists all matched ids in evaluation
@@ -97,4 +100,5 @@ FastAPI, Starlette, Uvicorn, httpx, pytest (all open source). Problem, rule lang
 Byte City AI Hackathon, Department of CSE, RUET.
 
 ## Deployed version
-Commit deployed for evaluation: _filled in at submission_
+Code commit deployed for evaluation: `af1dc8a` (10 Dec 2026, 9:19 PM BST). The commit after it, which is the
+one on Render, only adds this README text; the code is unchanged.
