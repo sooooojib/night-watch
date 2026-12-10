@@ -75,7 +75,7 @@ endpoint), `LLM_MODELS` (comma-separated, tried in order), `GROQ_API_KEY` (optio
 `tests/hard_rules.json` and `tests/hard_rules2.json` hold 25 tricky rule texts (undefined windows, typed values, Bangla, empty lists, `not`)
 with their expected compiled form, used to check the AI compiler (25/25 exact) and the fallback parser.
 `tests/paraphrase_exam.py [paraphrase_rules2.json] [--llm]` compiles 80 more reworded rules and compares them with the
-correct answers (parser alone: 54 right, 26 declined and sent to the AI, 0 wrong). `pytest tests` also runs compile-path
+correct answers (parser alone: 62 right, 18 declined and sent to the AI, 0 wrong). `pytest tests` also runs compile-path
 and fallback tests with simulated slow or failing AI providers; set `NW_LIVE_URL` to include a live check.
 
 ## Tech stack

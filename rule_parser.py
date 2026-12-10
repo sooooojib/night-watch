@@ -246,7 +246,7 @@ def identify_fact(a):
             return "f.mins_since_device_change"
         return "f.new_device"
     big = bool(re.search(r"largest|biggest|highest|maximum|max", a))
-    total = bool(re.search(r"\bsum\b|\btotal\b|added up|combined", a))
+    total = bool(re.search(r"\bsum\b|\btotal\b|added up|adds? up|combined", a))
     out = "outgoing payment" in a or "OUTPAY" in a
     if big:
         if "card" in a:
@@ -279,7 +279,7 @@ def identify_fact(a):
         if "customer" in a and "account" not in a:
             return "f.cash_count_60m" if w == 60 else "undefined.cash_count"
         return "f.cashouts_10m" if w == 10 else "undefined.cashouts"
-    if "bill payment" in a and w is not None:
+    if ("bill payment" in a or re.search(r"\bpaid (?:ORMORE|\d+|at least)?.*\bbills\b", a)) and w is not None:
         return "f.bills_20m" if w == 20 else "undefined.bills"
     if "BIGDEV" in a:
         return "f.dev_big_60m" if w == 60 else "undefined.dev_big"
@@ -307,7 +307,7 @@ def identify_fact(a):
     # event fields
     if "memo" in a:
         return "event.memo"
-    if "last active" in a:
+    if "last active" in a or re.search(r"\binactive for\b", a):
         return "event.customer.last_active_days"
     if "account" in a and ("opened" in a or "age" in a and "account age" in a):
         return "event.customer.account_age_days"
@@ -317,7 +317,7 @@ def identify_fact(a):
         return "event.merchant.country"
     if "merchant" in a and ("category" in a or "sells" in a):
         return "event.merchant.category"
-    if "biller" in a or "kind of bill" in a:
+    if "biller" in a or "kind of bill" in a or "bill is for" in a:
         return "event.biller_category"
     if "agent" in a:
         return "event.agent_id"
@@ -371,7 +371,7 @@ def parse_atom(a, ctx):
         return {"fact": "counterparty.confirmed_fraud", "op": "eq", "value": True}
     if re.search(r"(made|used|paid) online|online (card )?payment", a):
         return {"fact": "event.entry_mode", "op": "eq", "value": "ONLINE"}
-    if re.search(r"point of sale|in person at a", a):
+    if re.search(r"point[ -]of[ -]sale|in person at a", a):
         return {"fact": "event.entry_mode", "op": "eq", "value": "POS"}
     if re.search(r"(place|city|district|where).*something other than the customer's usual", a):
         return {"fact": "txn.geo_is_home", "op": "eq", "value": False}
@@ -403,7 +403,8 @@ def protect(cond):
     c = re.sub(r",?\s*\b(?:not counting|excluding|without counting|not including|leaving out) " + cur + ",?",
                " EXCLUDING_CURRENT ", c)
     c = re.sub(r",?\s*\b(?:including|counting|plus) " + cur + ",?", " INCLUDING_CURRENT ", c)
-    c = re.sub(r",?\s*\bthis one (?:included|counts too|too),?", " INCLUDING_CURRENT ", c)
+    c = re.sub(r",?\s*\bthis (?:one|event|transfer|payment|card payment|cash-out|bill payment) (?:included|counts too|too),?",
+               " INCLUDING_CURRENT ", c)
     c = c.replace("is missing or null", "IS_MISSING")
     c = re.sub(r"contains any of these,?\s*ignoring case:?", "CONTAINS_ANY", c)
     c = re.sub(r"\bor more\b", "ORMORE", c)
