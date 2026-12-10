@@ -8,3 +8,6 @@ __pycache__/
 AGENTS.md
 CLAUDE.md
 GEMINI.md
+
+# Word documents (notes, patches) stay local
+*.docx
