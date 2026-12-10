@@ -19,7 +19,9 @@ from prompt import SYSTEM_PROMPT
 BASE_URL = os.environ.get("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai").rstrip("/")
 API_KEY = os.environ.get("LLM_API_KEY") or os.environ.get("GEMINI_API_KEY", "")
 MODELS = [m.strip() for m in os.environ.get(
-    "LLM_MODELS", "gemini-3.5-flash,gemini-3.5-flash-lite,gemini-flash-lite-latest").split(",") if m.strip()]
+    "LLM_MODELS",
+    "gemini-3.6-flash,gemini-3.5-flash,gemini-3-flash-preview,gemini-3.8-flash,gemini-3.7-flash,"
+    "gemini-flash-latest,gemini-3.5-flash-lite,gemini-flash-lite-latest,gemini-3.1-flash-lite").split(",") if m.strip()]
 COMPILE_BUDGET_S = float(os.environ.get("COMPILE_BUDGET_S", "6.5"))  # must stay under the 8 s limit
 
 _cache = {}      # rule text -> compiled {"when", "then", "stop"}
@@ -115,9 +117,18 @@ async def _ask_llm(rules, model, timeout):
     return compiled
 
 
+CHUNK = int(os.environ.get("COMPILE_CHUNK", "4"))  # rules per LLM request; chunks run in parallel
+
+
 async def _compile_texts(rules):
-    """Compile rules whose text is not cached yet. Tries each model until the budget runs out."""
+    """Compile uncached rules: split into small chunks compiled in parallel (faster than one big request)."""
     deadline = time.monotonic() + COMPILE_BUDGET_S
+    chunks = [rules[i:i + CHUNK] for i in range(0, len(rules), CHUNK)]
+    await asyncio.gather(*(_compile_chunk(c, deadline, k) for k, c in enumerate(chunks)))
+
+
+async def _compile_chunk(rules, deadline, offset):
+    """Try models in order (best first) until one answers or the budget runs out."""
     last_err = None
     attempt = 0
     while time.monotonic() < deadline - 0.3:
@@ -130,7 +141,7 @@ async def _compile_texts(rules):
             return
         except Exception as e:  # rate limit, timeout, bad output -> next model
             last_err = e
-            print(f"[compile] {model} failed: {e!r}", flush=True)
+            print(f"[compile] {model} failed: {type(e).__name__}: {str(e)[:120]}", flush=True)
     raise CompileError(str(last_err))
 
 
