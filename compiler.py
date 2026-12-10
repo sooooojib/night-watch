@@ -27,13 +27,13 @@ MODELS = [m.strip() for m in os.environ.get(
 GROQ_KEY = os.environ.get("GROQ_API_KEY", "")
 GROQ_URL = "https://api.groq.com/openai/v1"
 GROQ_MODELS = [m.strip() for m in os.environ.get(
-    "GROQ_MODELS", "openai/gpt-oss-120b,llama-3.3-70b-versatile").split(",") if m.strip()]
+    "GROQ_MODELS", "openai/gpt-oss-120b,qwen/qwen3.8-27b,openai/gpt-oss-20b").split(",") if m.strip()]
 
-# Every (base_url, key, model) we may ask, best first: the two best primary models, then the backup
-# provider, then the remaining primary models.
+# Every (base_url, key, model) we may ask, best first: all primary (Gemini) models, then the backup
+# provider (Groq: slower, lower free quota, less accurate in our tests -> last resort before the parser).
 _primary = [(BASE_URL, API_KEY, m) for m in MODELS] if API_KEY else []
 _backup = [(GROQ_URL, GROQ_KEY, m) for m in GROQ_MODELS] if GROQ_KEY else []
-TARGETS = _primary[:2] + _backup + _primary[2:]
+TARGETS = _primary + _backup
 
 COMPILE_BUDGET_S = float(os.environ.get("COMPILE_BUDGET_S", "6.5"))  # must stay under the 8 s limit
 
@@ -62,6 +62,28 @@ def _valid_fact(name):
         or name.startswith("account.") or name.startswith("txn.") or name.startswith("counterparty."))
 
 
+# Facts with a closed set of values: an LLM answer using any other value is rejected (and retried).
+ENUM_FACTS = {
+    "event.type": {"LOGIN", "DEVICE_CHANGE", "SIM_SWAP", "PASSWORD_RESET", "BENEFICIARY_ADD", "TRANSFER",
+                   "MFS_CASHOUT", "CARD_TXN", "BILL_PAY", "SALARY_CREDIT", "REMITTANCE_IN", "ANALYST_VERDICT",
+                   "RULES_UPDATE", "SESSION_START", "SESSION_END"},
+    "event.rail": {"NPSB", "BEFTN", "RTGS", "INTERNAL"},
+    "event.customer.segment": {"STUDENT", "SALARIED", "BUSINESS", "ELDERLY", "EXPAT_FAMILY", "GENERAL"},
+    "event.customer.age_band": {"18-25", "26-35", "36-45", "46-59", "60+"},
+    "event.entry_mode": {"ONLINE", "POS"},
+    "event.verdict": {"FRAUD", "LEGIT"},
+}
+
+
+def _enum_ok(fact, op, v):
+    allowed = ENUM_FACTS.get(fact)
+    if allowed is None or op not in ("eq", "neq", "in", "not_in"):
+        return True
+    values = v if isinstance(v, list) else [v]
+    # Only plain strings are checked; a typed value the text asked for ("the number 1") is kept as is.
+    return all(x in allowed for x in values if isinstance(x, str))
+
+
 def _check_condition(c, depth=0):
     if not isinstance(c, dict) or depth > 8:
         return False
@@ -75,7 +97,7 @@ def _check_condition(c, depth=0):
     op, v = c["op"], c.get("value")
     if op in ("in", "not_in", "contains_any") and not isinstance(v, list):
         return False
-    return True
+    return _enum_ok(c["fact"], op, v)
 
 
 def _check_rule(r):
