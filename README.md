@@ -100,5 +100,5 @@ FastAPI, Starlette, Uvicorn, httpx, pytest (all open source). Problem, rule lang
 Byte City AI Hackathon, Department of CSE, RUET.
 
 ## Deployed version
-Code commit deployed for evaluation: `af1dc8a` (10 Dec 2026, 9:19 PM BST). The commit after it, which is the
+Code commit deployed for evaluation: `4bc5307` (10 Dec 2026, 9:34 PM BST). The commit after it, which is the
 one on Render, only adds this README text; the code is unchanged.
