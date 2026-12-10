@@ -33,6 +33,10 @@ def health():
     return {"status": "ok"}
 
 
+def _no_constants(name):
+    raise ValueError(f"non-standard JSON constant {name}")
+
+
 def error(code, status=400):
     return JSONResponse({"error": code}, status_code=status)
 
@@ -57,7 +61,7 @@ def documented(ev):
 async def decide(request: Request):
     raw = await request.body()
     try:
-        ev = json.loads(raw)
+        ev = json.loads(raw, parse_constant=_no_constants)  # NaN / Infinity are not valid JSON
     except (ValueError, UnicodeDecodeError):
         return error("MALFORMED_JSON")
     if not isinstance(ev, dict):
@@ -162,8 +166,12 @@ def arm_gap_timer(night):
     if night.timer:
         night.timer.cancel()
     night.timer_seq = night.next_seq
+    # The wait counts from when the first event behind the gap arrived, not from now: time it already spent
+    # queued (behind a compile or an earlier gap) counts, so two gaps can't add up past the 8 s limit.
+    waiting_since = night.pending[min(night.pending)][3]
+    delay = max(0.0, night.gap_ms / 1000 - (time.monotonic() - waiting_since))
     loop = asyncio.get_running_loop()
-    night.timer = loop.call_later(night.gap_ms / 1000, lambda: spawn(on_gap(night)))
+    night.timer = loop.call_later(delay, lambda: spawn(on_gap(night)))
 
 
 async def on_gap(night):

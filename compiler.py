@@ -92,6 +92,8 @@ def _enum_ok(fact, op, v):
 def _check_condition(c, depth=0):
     if not isinstance(c, dict) or depth > 8:
         return False
+    if sum(k in c for k in ("all", "any", "not", "fact")) != 1:
+        return False  # exactly one form per node (a node with both "all" and "fact" is malformed)
     if "all" in c or "any" in c:
         kids = c.get("all", c.get("any"))
         return isinstance(kids, list) and all(_check_condition(k, depth + 1) for k in kids)
@@ -179,10 +181,9 @@ async def _ask_llm(rules, target, timeout):
                          "freeze": bool(r["then"].get("freeze", False))},
                 "stop": r["stop"],
             }
-    missing = [r["id"] for r in rules if r["id"] not in compiled]
-    if missing:
-        raise ValueError(f"LLM output missing/invalid for {missing}")
-    return compiled
+    if not compiled:
+        raise ValueError(f"LLM output missing/invalid for {[r['id'] for r in rules]}")
+    return compiled  # may cover only some rules: the caller keeps those and retries the rest
 
 
 CHUNK = int(os.environ.get("COMPILE_CHUNK", "2"))  # rules per LLM request; chunks run in parallel
@@ -200,7 +201,7 @@ async def _compile_texts(rules, budget, per_call=None):
             print(f"[compile] chunk not compiled in time: {type(r).__name__}: {str(r)[:120]}", flush=True)
 
 
-PER_CALL_S = float(os.environ.get("COMPILE_PER_CALL_S", "6.0"))  # one slow model must not eat the budget
+PER_CALL_S = float(os.environ.get("COMPILE_PER_CALL_S", "4.0"))  # one slow model must not eat the budget
 # In the background nothing waits on the 8 s limit: a call may take longer, else an LLM that needs more than
 # PER_CALL_S per answer (it happens on a busy evening) could never compile a rule, and the rule would be given up.
 BACKGROUND_PER_CALL_S = float(os.environ.get("COMPILE_BACKGROUND_PER_CALL_S", "12"))
@@ -323,6 +324,7 @@ async def _compile_chunk(rules, deadline, offset, per_call=None):
     """Try models in order (best first), at most MAX_ROUNDS passes. After one full pass of failures use
     the parser; if the parser is unsure too, keep trying models until the rounds or the budget run out."""
     last_err = None
+    bad_output = False  # only bad translations count against a rule, not provider outages
     now = time.monotonic()
     if any(_failures.get(r["text"], (0, 0))[0] >= GIVE_UP_AFTER and now - _failures[r["text"]][1] < 600
            for r in rules):
@@ -346,11 +348,17 @@ async def _compile_chunk(rules, deadline, offset, per_call=None):
             # wait_for caps the whole call: httpx's timeout is per read, so a slow trickle could exceed it
             compiled = await asyncio.wait_for(_ask_llm(rules, target, timeout=limit), timeout=limit)
             for r in rules:
-                _cache[r["text"]] = compiled[r["id"]]
-                _failures.pop(r["text"], None)
-            return
+                if r["id"] in compiled:
+                    _cache[r["text"]] = compiled[r["id"]]
+                    _failures.pop(r["text"], None)
+            rules = [r for r in rules if r["text"] not in _cache]
+            if not rules:
+                return
+            bad_output = True
+            last_err = ValueError(f"LLM output missing/invalid for {[r['id'] for r in rules]}")
         except Exception as e:  # rate limit, busy, timeout, bad output -> next model
             last_err = e
+            bad_output = bad_output or isinstance(e, ValueError)
             if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 429:
                 _cooldown[(target[0], target[2])] = time.monotonic() + COOLDOWN_S
             print(f"[compile] {target[2]} failed: {type(e).__name__}: {str(e)[:120]}", flush=True)
@@ -360,9 +368,10 @@ async def _compile_chunk(rules, deadline, offset, per_call=None):
             await asyncio.sleep(0.2)  # every model refused: brief pause before another round
     if _try_parser(rules):
         return
-    for r in rules:
-        n = _failures.get(r["text"], (0, 0))[0]
-        _failures[r["text"]] = (n + 1, time.monotonic())
+    if bad_output:
+        for r in rules:
+            n = _failures.get(r["text"], (0, 0))[0]
+            _failures[r["text"]] = (n + 1, time.monotonic())
     raise CompileError(str(last_err))
 
 

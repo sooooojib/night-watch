@@ -284,7 +284,7 @@ def identify_fact(a):
     if "BIGDEV" in a:
         return "f.dev_big_60m" if w == 60 else "undefined.dev_big"
     if "memo" in a and re.search(r"last|latest|previous|most recent|earlier", a):
-        return "f.last_out_memo" if "cash-out" in a else "f.last_memo"
+        return "f.last_out_memo" if re.search(r"cash-?outs?|cashouts", a) else "f.last_memo"
     # built-in facts
     if "payee" in a and re.search(r"\bis new\b|\bnew payee|never paid", a):
         return "counterparty.is_new"
@@ -382,6 +382,10 @@ def parse_atom(a, ctx):
 def _generic_atom(a, ctx):
     op, value, rest = extract_op(a, ctx)
     fact = identify_fact(rest + " " + a)
+    if re.search(r"\b(?:same|this|that) device\b", a) and "dev" not in fact and not fact.startswith("undefined."):
+        raise Unsure("a device-level count, but this keyword counts the whole account")
+    if fact == "txn.geo_is_home" and op not in ("is_missing",) and not isinstance(value, bool):
+        raise Unsure("usual city compared with a value, not a yes/no")
     if fact.startswith("undefined.") and window(a) is None and re.search(r"\b\d+ ?(?:minutes?|mins?)\b", a):
         raise Unsure("a window we could not read")  # let the LLM decide instead of guessing 'undefined'
     if fact in ("counterparty.mins_since_beneficiary_add", "f.mins_since_sim_swap", "f.mins_since_reset",

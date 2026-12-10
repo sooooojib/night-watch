@@ -17,7 +17,8 @@ def with_stand_ins(compiled, missing, rules, previous):
     place (the desk usually restates a rule under the same id), so the night never loses a working rule.
     The complete new ruleset replaces this as soon as the background compile finishes."""
     old = {r["id"]: r for r in previous.get("rules", [])}
-    stand_ins = [old[i] for i in missing if i in old]
+    # A stand-in may differ from the new rule, and a freeze can't be undone, so stand-ins never freeze.
+    stand_ins = [dict(old[i], then=dict(old[i]["then"], freeze=False)) for i in missing if i in old]
     if not stand_ins:
         return compiled
     prio = {r["id"]: (r["priority"], r["id"]) for r in rules.get("rules", [])}
