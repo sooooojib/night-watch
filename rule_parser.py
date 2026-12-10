@@ -291,8 +291,10 @@ def identify_fact(a):
         return "counterparty.confirmed_fraud"
     if "first paid" in a and "days" in a:
         return "counterparty.first_seen_days"
-    if "percent" in a or "percentage" in a:
-        return "txn.amount_pct_of_monthly_avg"
+    if ("percent" in a or "percentage" in a):
+        if "average monthly" in a or "monthly average" in a:
+            return "txn.amount_pct_of_monthly_avg"
+        raise Unsure("percent of something other than the monthly average")
     if "balance" in a or "could still spend" in a:
         return "account.balance"
     if "hour" in a:
@@ -343,7 +345,7 @@ def parse_atom(a, ctx):
     for word, seg in SEGMENT_WORDS.items():
         if re.fullmatch(rf"(?:the )?customer is (?:an? )?{word}(?: customer)?", a):
             return {"fact": "event.customer.segment", "op": "eq", "value": seg}
-    m = re.fullmatch(r"(?:the customer is |it's |it is )?aged (\d+) or more", a)
+    m = re.fullmatch(r"(?:the customer is |the customer's |it's |it is )?aged (\d+) (?:or more|ORMORE)", a)
     if m and m.group(1) == "60":
         return {"fact": "event.customer.age_band", "op": "eq", "value": "60+"}
     m = re.fullmatch(r"(?:it'?s|it is|this is) an? (.+)", a)
@@ -351,6 +353,8 @@ def parse_atom(a, ctx):
         for word, t in TYPE_WORDS:
             if m.group(1).startswith(word):
                 return {"fact": "event.type", "op": "eq", "value": t}
+    if re.search(r"(analysts? (have |has )?confirmed|confirmed by the analysts).*(fraud|fraudster)", a) and "not" not in a:
+        return {"fact": "counterparty.confirmed_fraud", "op": "eq", "value": True}
     if re.search(r"(made|used|paid) online|online (card )?payment", a):
         return {"fact": "event.entry_mode", "op": "eq", "value": "ONLINE"}
     if re.search(r"point of sale|in person at a", a):
@@ -375,6 +379,7 @@ def protect(cond):
     """Rewrite fixed phrases so commas/'or'/'and' inside them are not mistaken for structure."""
     c = cond
     c = re.sub(r",?\s*which is (?:never|always) true", "", c)
+    c = re.sub(r",?\s*\b(?:not counting|excluding|without counting|not including) this one,?", " EXCLUDING_CURRENT ", c)
     c = re.sub(r",?\s*\b(?:including|counting) this one,?", " INCLUDING_CURRENT ", c)
     c = re.sub(r",?\s*\bthis one (?:included|counts too|too),?", " INCLUDING_CURRENT ", c)
     c = c.replace("is missing or null", "IS_MISSING")
