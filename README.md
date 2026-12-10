@@ -81,7 +81,12 @@ with their expected compiled form, used to check the AI compiler (25/25 exact) a
 
 ## AI tools used
 - **Claude Code** (Anthropic) — AI coding assistant used to design and write this code with the team.
-- **Google Gemini API** — runtime AI that translates the desk's English rules into the rule language.
+- **OpenAI Codex** — used by a teammate to review the code and test it against simulated slow AI providers;
+  its findings were fixed in this code.
+- **Google Gemini API** (3.x Flash models) — runtime AI that translates the desk's English rules into the rule
+  language, for the rules the hand-written parser is not sure about.
+- **Groq API** (open-weight models such as gpt-oss-120b) — runtime backup for the Gemini API, used only if every
+  Gemini model is unavailable.
 
 ## Credits
 FastAPI, Starlette, Uvicorn, httpx, pytest (all open source). Problem, rule language and Night 0 data:
