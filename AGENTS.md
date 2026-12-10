@@ -86,4 +86,5 @@ Keep this file up to date. NEVER put passwords, API keys, or database URLs in th
   push (repo linked by URL): deploy with `render deploys create srv-dcd9np0m7kps73avl9ag --confirm --wait`.
 - Rule compiler (COMPILE_MODE=parser_first, default): hand-written parser takes rules it is sure about → the rest go
   to Gemini (key in Render env GEMINI_API_KEY, local .env), rotating models on 429/503 → Groq. Free Gemini quota is
-  ~20 req/model/day, hence parser first. Tests: tests/test_night0.py, tests/test_edges.py, tests/live_check.py URL.
+  ~20 req/model/day, hence parser first. Never 422: ACK with the rules compiled in
+  time (6.5 s budget, 2 rules/LLM call), finish the rest in the background (30 s). Tests: tests/test_night0.py, tests/test_edges.py, tests/live_check.py URL.

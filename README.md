@@ -42,8 +42,10 @@ POST /decide ─▶ parse JSON ─▶ validate ─▶ find night ─▶ duplicat
   (about 20 requests per model per day), the default `COMPILE_MODE=parser_first` lets the hand-written parser
   compile every rule it is sure about, and only the rules it is unsure about go to Gemini, in parallel chunks with
   a 6.5 s budget inside the 8 s limit. If a model is rate-limited or busy, the next Gemini model is tried (each has
-  its own quota), then Groq. Only if every model fails does the event get `422 COMPILATION_FAILED` as the spec
-  requires (the previous ruleset stays in force). `COMPILE_MODE=llm_first` asks Gemini first and uses the parser
+  its own quota), then Groq. Every compiled rule is checked: a feature with a window (e.g. 15 minutes) is only
+  accepted if the text says that many minutes. Since the expected answer is always ACK (Rule Language §1.8), we
+  never send 422: if some rules are not compiled within the budget, we ACK with the rules that did compile and keep
+  compiling the rest in the background for up to 30 s, switching them on as soon as they are ready. `COMPILE_MODE=llm_first` asks Gemini first and uses the parser
   only as a fallback.
 - **Combining several matched rules:** the most severe decision wins (`DECLINE` > `HOLD` > `APPROVE`);
   `reason_codes` are the matched rules' reasons in evaluation order, without repeats; `matched_rules` lists all
