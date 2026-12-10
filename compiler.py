@@ -15,6 +15,7 @@ import httpx
 
 from keywords import DECISIONS, OPERATORS, REASONS
 from prompt import SYSTEM_PROMPT
+from rule_parser import parse_rule
 
 BASE_URL = os.environ.get("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai").rstrip("/")
 API_KEY = os.environ.get("LLM_API_KEY") or os.environ.get("GEMINI_API_KEY", "")
@@ -127,21 +128,48 @@ async def _compile_texts(rules):
     await asyncio.gather(*(_compile_chunk(c, deadline, k) for k, c in enumerate(chunks)))
 
 
+PER_CALL_S = float(os.environ.get("COMPILE_PER_CALL_S", "4.5"))  # one slow model must not eat the budget
+
+
+def _try_parser(rules):
+    """Fallback: the hand-written parser. Succeeds only if it understands every rule of the chunk."""
+    parsed = {r["id"]: parse_rule(r["text"]) for r in rules}
+    if all(parsed.values()):
+        for r in rules:
+            _cache[r["text"]] = parsed[r["id"]]
+        print(f"[compile] parser fallback compiled {len(rules)} rule(s)", flush=True)
+        return True
+    return False
+
+
 async def _compile_chunk(rules, deadline, offset):
-    """Try models in order (best first) until one answers or the budget runs out."""
+    """Try models in order (best first). After one full round of failures use the parser;
+    if the parser is unsure too, keep trying models until the budget runs out."""
     last_err = None
     attempt = 0
+    parser_tried = not API_KEY
+    if parser_tried and _try_parser(rules):
+        return
     while time.monotonic() < deadline - 0.3:
         model = MODELS[attempt % len(MODELS)]
         attempt += 1
         try:
-            compiled = await _ask_llm(rules, model, timeout=max(0.5, deadline - time.monotonic()))
+            remaining = deadline - time.monotonic()
+            compiled = await _ask_llm(rules, model, timeout=max(0.5, min(PER_CALL_S, remaining)))
             for r in rules:
                 _cache[r["text"]] = compiled[r["id"]]
             return
-        except Exception as e:  # rate limit, timeout, bad output -> next model
+        except Exception as e:  # rate limit, busy, timeout, bad output -> next model
             last_err = e
             print(f"[compile] {model} failed: {type(e).__name__}: {str(e)[:120]}", flush=True)
+        if attempt >= len(MODELS) and not parser_tried:
+            parser_tried = True
+            if _try_parser(rules):
+                return
+        if attempt % len(MODELS) == 0:
+            await asyncio.sleep(0.2)  # every model refused: brief pause before another round
+    if not parser_tried and _try_parser(rules):
+        return
     raise CompileError(str(last_err))
 
 
@@ -150,8 +178,6 @@ async def compile_ruleset(ruleset):
     enabled = [r for r in ruleset.get("rules", []) if r.get("enabled")]
     todo = [r for r in enabled if r["text"] not in _cache]
     if todo:
-        if not API_KEY:
-            raise CompileError("no LLM API key configured")
         key = frozenset(r["text"] for r in todo)
         fut = _inflight.get(key)
         if fut is None:
