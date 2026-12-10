@@ -382,6 +382,9 @@ def parse_atom(a, ctx):
 def _generic_atom(a, ctx):
     op, value, rest = extract_op(a, ctx)
     fact = identify_fact(rest + " " + a)
+    if fact in ("f.card_max_120m", "f.out_sum_30m_inc") and not includes_current(a):
+        # these keywords count the current payment; a clause that doesn't say so has no keyword -> let the AI decide
+        raise Unsure("keyword includes this payment, the clause does not say so")
     if re.search(r"\b(?:same|this|that) device\b", a) and "dev" not in fact and not fact.startswith("undefined."):
         raise Unsure("a device-level count, but this keyword counts the whole account")
     if fact == "txn.geo_is_home" and op not in ("is_missing",) and not isinstance(value, bool):
