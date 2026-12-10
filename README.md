@@ -1,0 +1,82 @@
+# Night Watch — Byte City Bank's real-time rule engine
+
+Team **JnU noobs** (Jagannath University) · Byte City AI Hackathon, RUET CSE Fest 2K27 · Mission 01
+
+**Live service:** https://jnu-night-watch.onrender.com (`GET /health`, `POST /decide`)
+
+Night Watch receives every event of a simulated banking night, puts the night back in order, keeps the
+ledger (balances, holds, freezes), turns the risk desk's **spoken English rules** into exact rules with an
+LLM, evaluates them against features computed from the night's history, and returns the one correct
+decision synchronously.
+
+## How it works
+
+```
+POST /decide ─▶ parse JSON ─▶ validate ─▶ find night ─▶ duplicate / stale check
+                                                           │
+   response ◀─ store answer ◀─ decide ◀─ process in seq order ◀─ ordering buffer (gap timeout)
+```
+
+| File | What it does |
+|---|---|
+| `main.py` | HTTP endpoints, per-night ordering buffer, gap timeout, duplicates (`PAYLOAD_MISMATCH`, `STALE_SEQ`) |
+| `validation.py` | Request schema checks → `MALFORMED_JSON`, `MISSING_FIELD`, `INVALID_FIELD`, `UNKNOWN_TYPE` |
+| `night.py` | One night's state and the decision pipeline: frozen → funds → rules → hold capacity → freeze → money effect; analyst verdicts |
+| `features.py` | Built-in facts (`account.balance`, `txn.hour`, `counterparty.*`, …) and every `f.*` feature over the night's history |
+| `keywords.py` | The keyword table: every feature's event types, key, window and whether the current event counts |
+| `rules.py` | Evaluates compiled rules: strict JSON types, missing facts → false, priority order, stop |
+| `compiler.py` + `prompt.py` | **AI rule compiler**: sends spoken rules to Gemini with the keyword table and the desk's conventions, validates the JSON it returns, caches by rule text |
+
+### Key design points
+- **Ordering:** every night processes events strictly by `seq`. Early events wait in a buffer; a missing
+  `seq` is given up after `config.gap_timeout_ms`, and a late copy of it gets `409 STALE_SEQ`.
+- **Concurrency:** one asyncio event loop and one ordered queue per night, so a burst of simultaneous
+  withdrawals is processed one by one against the real available balance — the bank never over-approves.
+- **Idempotency:** each answer is stored under its `seq`; a duplicate gets exactly the same answer (even if the
+  rules changed since). A different payload with a known `seq` gets `409 PAYLOAD_MISMATCH`. `received_at` is
+  ignored when comparing payloads (it is network noise and no rule uses it).
+- **Isolation:** all state lives in a per-`session_id` object; nights share nothing (except the compile cache,
+  which only maps rule text → compiled rule).
+- **AI rule compiler:** rule texts are compiled once per text (cache), in parallel chunks, with a 6.5 s budget
+  inside the 8 s limit. If a model is rate-limited or busy, the next Gemini model is tried. If no model answers,
+  the event gets `422 COMPILATION_FAILED` as the spec requires (the previous ruleset stays in force).
+- **Combining several matched rules:** the most severe decision wins (`DECLINE` > `HOLD` > `APPROVE`);
+  `reason_codes` are the matched rules' reasons in evaluation order, without repeats; `matched_rules` lists all
+  matched ids in evaluation order. (The documents do not spell this out; it is isolated in `rules.run_rules`.)
+
+## Run locally
+
+```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+echo 'GEMINI_API_KEY=your-key' > .env          # never commit this file
+set -a; . ./.env; set +a
+.venv/bin/uvicorn main:app --reload             # http://localhost:8000/docs
+```
+
+Environment variables: `GEMINI_API_KEY` (or `LLM_API_KEY`), optional `LLM_BASE_URL` (any OpenAI-compatible
+endpoint), `LLM_MODELS` (comma-separated, tried in order), `COMPILE_BUDGET_S`, `COMPILE_CHUNK`.
+
+## Tests
+
+```bash
+.venv/bin/python tests/test_night0.py   # replays the official practice night (P-03), compares every graded field
+.venv/bin/python tests/test_edges.py    # validation, duplicates, gap timeout, 30-request rush, holds, verdicts, freeze
+```
+`tests/hard_rules.json` holds tricky rule texts (undefined windows, typed values, Bangla, empty lists, `not`)
+with their expected compiled form, used to check the AI compiler.
+
+## Tech stack
+- Python 3.12, FastAPI, Uvicorn, httpx
+- Hosting: Render (free web service, Singapore)
+- AI model: Google **Gemini** (3.x Flash family) through its OpenAI-compatible API, for compiling spoken rules
+
+## AI tools used
+- **Claude Code** (Anthropic) — AI coding assistant used to design and write this code with the team.
+- **Google Gemini API** — runtime AI that translates the desk's English rules into the rule language.
+
+## Credits
+FastAPI, Starlette, Uvicorn, httpx, pytest (all open source). Problem, rule language and Night 0 data:
+Byte City AI Hackathon, Department of CSE, RUET.
+
+## Deployed version
+Commit deployed for evaluation: _filled in at submission_
