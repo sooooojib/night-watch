@@ -81,3 +81,8 @@ Keep this file up to date. NEVER put passwords, API keys, or database URLs in th
 
 ## Status log (append as things happen)
 - 10 Dec: Render, Neon, GitHub CLIs logged in on leader's laptop. Render test deploy succeeded.
+- 10 Dec 6 PM: problem is "Night Watch" (fraud rule engine, POST /decide). Repo sooooojib/night-watch, Render service
+  jnu-night-watch (srv-dcd9np0m7kps73avl9ag) → https://jnu-night-watch.onrender.com. Render does NOT auto-deploy on
+  push (repo linked by URL): deploy with `render deploys create srv-dcd9np0m7kps73avl9ag --confirm --wait`.
+- Rule compiler: Gemini (key in Render env GEMINI_API_KEY, local .env) → rotates models on 429/503 → hand-written
+  parser fallback. Tests: tests/test_night0.py, tests/test_edges.py, tests/live_check.py URL.

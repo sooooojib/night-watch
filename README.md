@@ -26,6 +26,7 @@ POST /decide ─▶ parse JSON ─▶ validate ─▶ find night ─▶ duplicat
 | `keywords.py` | The keyword table: every feature's event types, key, window and whether the current event counts |
 | `rules.py` | Evaluates compiled rules: strict JSON types, missing facts → false, priority order, stop |
 | `compiler.py` + `prompt.py` | **AI rule compiler**: sends spoken rules to Gemini with the keyword table and the desk's conventions, validates the JSON it returns, caches by rule text |
+| `rule_parser.py` | Hand-written fallback parser for the desk's conventions, used only if every Gemini model fails; it returns "unsure" rather than guess |
 
 ### Key design points
 - **Ordering:** every night processes events strictly by `seq`. Early events wait in a buffer; a missing
@@ -38,8 +39,9 @@ POST /decide ─▶ parse JSON ─▶ validate ─▶ find night ─▶ duplicat
 - **Isolation:** all state lives in a per-`session_id` object; nights share nothing (except the compile cache,
   which only maps rule text → compiled rule).
 - **AI rule compiler:** rule texts are compiled once per text (cache), in parallel chunks, with a 6.5 s budget
-  inside the 8 s limit. If a model is rate-limited or busy, the next Gemini model is tried. If no model answers,
-  the event gets `422 COMPILATION_FAILED` as the spec requires (the previous ruleset stays in force).
+  inside the 8 s limit. If a model is rate-limited or busy, the next Gemini model is tried (each has its own quota). If every model
+  fails, the hand-written parser compiles the rules; only if it is unsure too does the event get
+  `422 COMPILATION_FAILED` as the spec requires (the previous ruleset stays in force).
 - **Combining several matched rules:** the most severe decision wins (`DECLINE` > `HOLD` > `APPROVE`);
   `reason_codes` are the matched rules' reasons in evaluation order, without repeats; `matched_rules` lists all
   matched ids in evaluation order. (The documents do not spell this out; it is isolated in `rules.run_rules`.)
@@ -62,8 +64,9 @@ endpoint), `LLM_MODELS` (comma-separated, tried in order), `COMPILE_BUDGET_S`, `
 .venv/bin/python tests/test_night0.py   # replays the official practice night (P-03), compares every graded field
 .venv/bin/python tests/test_edges.py    # validation, duplicates, gap timeout, 30-request rush, holds, verdicts, freeze
 ```
-`tests/hard_rules.json` holds tricky rule texts (undefined windows, typed values, Bangla, empty lists, `not`)
-with their expected compiled form, used to check the AI compiler.
+`tests/live_check.py URL` replays Night 0 (with its out-of-order wave) against a deployed service.
+`tests/hard_rules.json` and `tests/hard_rules2.json` hold 25 tricky rule texts (undefined windows, typed values, Bangla, empty lists, `not`)
+with their expected compiled form, used to check the AI compiler (25/25 exact) and the fallback parser.
 
 ## Tech stack
 - Python 3.12, FastAPI, Uvicorn, httpx
