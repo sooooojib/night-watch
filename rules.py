@@ -81,8 +81,9 @@ def run_rules(ruleset, get_fact):
     """Evaluate enabled rules in priority order (ties by id).
 
     Returns (decision, reason_codes, matched_ids, freeze).
-    Combination of several matches: the most severe decision wins (DECLINE > HOLD > APPROVE),
-    reason codes are the matched rules' reasons in evaluation order without repeats.
+    Combination of several matches (organisers' clarification, 10 Dec): the strictest decision wins
+    (DECLINE > HOLD > APPROVE), and reason_codes holds the reasons of only the matched rules whose decision
+    is that winning decision, in evaluation order, without repeats.
     """
     matched = []
     for rule in ruleset["rules"]:  # already enabled-only and sorted
@@ -98,6 +99,8 @@ def run_rules(ruleset, get_fact):
     decision = max((r["then"]["decision"] for r in matched), key=lambda x: SEVERITY[x])
     reasons = []
     for r in matched:
+        if r["then"]["decision"] != decision:
+            continue
         code = r["then"]["reason"]
         if code not in reasons:
             reasons.append(code)

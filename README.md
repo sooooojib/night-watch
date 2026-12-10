@@ -34,8 +34,8 @@ POST /decide ─▶ parse JSON ─▶ validate ─▶ find night ─▶ duplicat
 - **Concurrency:** one asyncio event loop and one ordered queue per night, so a burst of simultaneous
   withdrawals is processed one by one against the real available balance — the bank never over-approves.
 - **Idempotency:** each answer is stored under its `seq`; a duplicate gets exactly the same answer (even if the
-  rules changed since). A different payload with a known `seq` gets `409 PAYLOAD_MISMATCH`. `received_at` is
-  ignored when comparing payloads (it is network noise and no rule uses it).
+  rules changed since). A different payload with a known `seq` gets `409 PAYLOAD_MISMATCH`. As clarified by
+  the organisers, only `received_at` may differ between a duplicate and the original; everything else must match.
 - **Isolation:** all state lives in a per-`session_id` object; nights share nothing (except the compile cache,
   which only maps rule text → compiled rule).
 - **AI rule compiler:** rule texts are compiled once per text (cache). Because the free Gemini quota is small
@@ -47,9 +47,10 @@ POST /decide ─▶ parse JSON ─▶ validate ─▶ find night ─▶ duplicat
   never send 422: if some rules are not compiled within the budget, we ACK with the rules that did compile and keep
   compiling the rest in the background for up to 30 s, switching them on as soon as they are ready. `COMPILE_MODE=llm_first` asks Gemini first and uses the parser
   only as a fallback.
-- **Combining several matched rules:** the most severe decision wins (`DECLINE` > `HOLD` > `APPROVE`);
-  `reason_codes` are the matched rules' reasons in evaluation order, without repeats; `matched_rules` lists all
-  matched ids in evaluation order. (The documents do not spell this out; it is isolated in `rules.run_rules`.)
+- **Combining several matched rules** (organisers' clarification, 10 Dec): the strictest decision wins
+  (`DECLINE` > `HOLD` > `APPROVE`); `reason_codes` holds the reasons of only the matched rules whose decision is
+  that winning decision, in evaluation order, without repeats; `matched_rules` lists all matched ids in evaluation
+  order. Implemented in `rules.run_rules`.
 
 ## Run locally
 
