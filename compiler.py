@@ -19,7 +19,7 @@ from prompt import SYSTEM_PROMPT
 BASE_URL = os.environ.get("LLM_BASE_URL", "https://generativelanguage.googleapis.com/v1beta/openai").rstrip("/")
 API_KEY = os.environ.get("LLM_API_KEY") or os.environ.get("GEMINI_API_KEY", "")
 MODELS = [m.strip() for m in os.environ.get(
-    "LLM_MODELS", "gemini-2.5-flash,gemini-2.5-flash-lite,gemini-2.0-flash").split(",") if m.strip()]
+    "LLM_MODELS", "gemini-3.5-flash,gemini-3.5-flash-lite,gemini-flash-lite-latest").split(",") if m.strip()]
 COMPILE_BUDGET_S = float(os.environ.get("COMPILE_BUDGET_S", "6.5"))  # must stay under the 8 s limit
 
 _cache = {}      # rule text -> compiled {"when", "then", "stop"}
@@ -92,8 +92,9 @@ async def _ask_llm(rules, model, timeout):
         "response_format": {"type": "json_object"},
         "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}],
     }
-    if model.startswith("gemini-2.5"):
-        body["reasoning_effort"] = os.environ.get("LLM_REASONING", "low")
+    effort = os.environ.get("LLM_REASONING", "low")
+    if effort and model.startswith("gemini") and "lite" not in model:
+        body["reasoning_effort"] = effort
     resp = await _http().post(f"{BASE_URL}/chat/completions", json=body, timeout=timeout,
                               headers={"Authorization": f"Bearer {API_KEY}"})
     resp.raise_for_status()
