@@ -173,14 +173,17 @@ async def _ask_llm(rules, target, timeout):
     texts = {r["id"]: r["text"] for r in rules}
     compiled = {}
     for r in out.get("rules", []):
-        if isinstance(r, dict) and _check_rule(r) and r.get("id") in texts \
-                and windows_match(r, texts[r["id"]]):
-            compiled[r.get("id")] = {
-                "when": r["when"],
-                "then": {"decision": r["then"]["decision"], "reason": r["then"]["reason"],
-                         "freeze": bool(r["then"].get("freeze", False))},
-                "stop": r["stop"],
-            }
+        try:  # check each returned rule on its own: one malformed rule must not discard its valid siblings
+            if isinstance(r, dict) and _check_rule(r) and r.get("id") in texts \
+                    and windows_match(r, texts[r["id"]]):
+                compiled[r.get("id")] = {
+                    "when": r["when"],
+                    "then": {"decision": r["then"]["decision"], "reason": r["then"]["reason"],
+                             "freeze": bool(r["then"].get("freeze", False))},
+                    "stop": r["stop"],
+                }
+        except Exception:
+            continue  # this rule is invalid; it stays missing and is asked again
     if not compiled:
         raise ValueError(f"LLM output missing/invalid for {[r['id'] for r in rules]}")
     return compiled  # may cover only some rules: the caller keeps those and retries the rest
