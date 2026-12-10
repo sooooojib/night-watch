@@ -12,12 +12,20 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from compiler import COMPILE_BUDGET_S
-from keywords import MONEY_TYPES
+from keywords import MONEY_TYPES, OUT_TYPES
 from night import Night
 from validation import SCHEMA, Invalid, validate_event
 
 app = FastAPI(title="Night Watch")
 nights = {}  # session_id -> Night
+_tasks = set()  # strong references: asyncio only keeps weak ones, and a collected task would hang a request
+
+
+def spawn(coro):
+    task = asyncio.ensure_future(coro)
+    _tasks.add(task)
+    task.add_done_callback(_tasks.discard)
+    return task
 
 
 @app.get("/health")
@@ -94,7 +102,7 @@ async def decide(request: Request):
     night.pending[seq] = (ev, key, fut, time.monotonic())
     # The pump runs on its own, so this request is answered as soon as ITS event is done,
     # not after every later event the pump goes on to process.
-    asyncio.ensure_future(pump(night))
+    spawn(pump(night))
     status, body = await asyncio.shield(fut)
     return JSONResponse(body, status_code=status)
 
@@ -108,6 +116,7 @@ async def pump(night):
         while night.next_seq in night.pending:
             seq = night.next_seq
             ev, key, fut, arrived = night.pending[seq]
+            await wait_for_rules(night, ev, arrived)
             try:
                 budget = COMPILE_BUDGET_S - (time.monotonic() - arrived)  # time spent queued counts too
                 status, body = await night.process(ev, budget)
@@ -124,6 +133,22 @@ async def pump(night):
     arm_gap_timer(night)
 
 
+REPLY_BY_S = 7.0  # answer well inside the grader's 8 s
+
+
+async def wait_for_rules(night, ev, arrived):
+    """If part of the live ruleset is still compiling in the background, a money-out event waits for it
+    (only as long as its own 8 s allow), so it is decided by the complete ruleset when at all possible."""
+    bg = night._bg
+    if ev["type"] in OUT_TYPES and bg is not None and not bg.done():
+        wait = REPLY_BY_S - (time.monotonic() - arrived)
+        if wait > 0:
+            try:
+                await asyncio.wait_for(asyncio.shield(bg), timeout=wait)
+            except Exception:  # timed out or failed: decide with the rules we have
+                pass
+
+
 def arm_gap_timer(night):
     """If later events are waiting for a missing seq, give that seq up after gap_timeout_ms."""
     if not night.pending:
@@ -137,7 +162,7 @@ def arm_gap_timer(night):
         night.timer.cancel()
     night.timer_seq = night.next_seq
     loop = asyncio.get_running_loop()
-    night.timer = loop.call_later(night.gap_ms / 1000, lambda: asyncio.ensure_future(on_gap(night)))
+    night.timer = loop.call_later(night.gap_ms / 1000, lambda: spawn(on_gap(night)))
 
 
 async def on_gap(night):

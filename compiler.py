@@ -128,12 +128,12 @@ def _facts_in(c):
 
 
 def windows_match(compiled, text):
-    """A feature with a window (f.senders_15m, f.out_sum_30m_inc) is only accepted if the rule text
-    says that many minutes. Catches a compiler picking the wrong window (e.g. 60 for "15 minutes")."""
+    """A feature with a window (f.senders_15m, f.out_sum_30m_inc) is only accepted if the rule text has
+    that number (not as Taka/days/times). Catches a compiler picking the wrong window (60 for "15 minutes")."""
     low = text.lower()
     for fact in _facts_in(compiled["when"]):
         m = re.fullmatch(r"f\..*?_(\d+)m(?:_inc)?", fact)
-        if m and not re.search(rf"\b{m.group(1)}\s*-?\s*minute", low):
+        if m and not re.search(rf"(?<![\d.,]){m.group(1)}(?![\d.,]?\d)(?!\s*(?:taka|days?|times?|percent|%|hours?))", low):
             return False
     return True
 
@@ -220,20 +220,39 @@ def _try_parser(rules):
     return False
 
 
+_cooldown = {}   # (base_url, model) -> time until which we don't ask it (it said 429: quota used up)
+_failures = {}   # rule text -> (failed compiles, time of last failure)
+COOLDOWN_S = 300
+MAX_ROUNDS = 2   # passes over the models per compile, so one bad rule can't burn the free quota
+GIVE_UP_AFTER = 3
+
+
+def _available_targets():
+    now = time.monotonic()
+    return [t for t in TARGETS if _cooldown.get((t[0], t[2]), 0) <= now]
+
+
 async def _compile_chunk(rules, deadline, offset):
-    """Try models in order (best first). After one full round of failures use the parser;
-    if the parser is unsure too, keep trying models until the budget runs out."""
+    """Try models in order (best first), at most MAX_ROUNDS passes. After one full pass of failures use
+    the parser; if the parser is unsure too, keep trying models until the rounds or the budget run out."""
     last_err = None
-    attempt = 0
-    if not TARGETS:  # no LLM configured: the parser is all we have
+    now = time.monotonic()
+    if any(_failures.get(r["text"], (0, 0))[0] >= GIVE_UP_AFTER and now - _failures[r["text"]][1] < 600
+           for r in rules):
         if _try_parser(rules):
             return
-        raise CompileError("parser unsure and no LLM configured")
-    parser_tried = False
-    while time.monotonic() < deadline - 0.3:
-        target = TARGETS[attempt % len(TARGETS)]
-        model = target[2]
-        attempt += 1
+        raise CompileError("gave up on this rule for now (failed repeatedly)")
+    targets = _available_targets()
+    if not targets:
+        if _try_parser(rules):
+            return
+        raise CompileError("no LLM available (none configured, or all rate-limited)")
+    for attempt in range(MAX_ROUNDS * len(targets)):
+        if time.monotonic() >= deadline - 0.3:
+            break
+        target = targets[attempt % len(targets)]
+        if _cooldown.get((target[0], target[2]), 0) > time.monotonic():
+            continue
         try:
             remaining = deadline - time.monotonic()
             limit = max(0.5, min(PER_CALL_S, remaining))
@@ -241,18 +260,22 @@ async def _compile_chunk(rules, deadline, offset):
             compiled = await asyncio.wait_for(_ask_llm(rules, target, timeout=limit), timeout=limit)
             for r in rules:
                 _cache[r["text"]] = compiled[r["id"]]
+                _failures.pop(r["text"], None)
             return
         except Exception as e:  # rate limit, busy, timeout, bad output -> next model
             last_err = e
-            print(f"[compile] {model} failed: {type(e).__name__}: {str(e)[:120]}", flush=True)
-        if attempt >= len(TARGETS) and not parser_tried:
-            parser_tried = True
-            if _try_parser(rules):
-                return
-        if attempt % len(TARGETS) == 0:
+            if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 429:
+                _cooldown[(target[0], target[2])] = time.monotonic() + COOLDOWN_S
+            print(f"[compile] {target[2]} failed: {type(e).__name__}: {str(e)[:120]}", flush=True)
+        if attempt + 1 == len(targets) and _try_parser(rules):
+            return  # a full pass failed: the hand-written parser, if it is sure
+        if (attempt + 1) % len(targets) == 0:
             await asyncio.sleep(0.2)  # every model refused: brief pause before another round
-    if not parser_tried and _try_parser(rules):
+    if _try_parser(rules):
         return
+    for r in rules:
+        n = _failures.get(r["text"], (0, 0))[0]
+        _failures[r["text"]] = (n + 1, time.monotonic())
     raise CompileError(str(last_err))
 
 
@@ -308,7 +331,9 @@ async def finish_ruleset(ruleset):
     """Keep compiling the rules that missed the deadline, for up to BACKGROUND_S seconds.
     Returns the complete compiled ruleset, or None if some rules still could not be compiled."""
     end = time.monotonic() + BACKGROUND_S
-    while time.monotonic() < end - 1:
+    for _ in range(2):  # a couple of tries only: the free LLM quota must last the whole judging window
+        if time.monotonic() >= end - 1:
+            break
         await _compile_missing(ruleset, min(COMPILE_BUDGET_S * 2, end - time.monotonic()))
         built, missing = _build(ruleset)
         if not missing:

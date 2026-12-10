@@ -200,7 +200,7 @@ def window(a):
 
 
 def includes_current(a):
-    return "INCLUDING_CURRENT" in a or bool(re.search(r"(including|counting) (this one|the current)", a))
+    return "INCLUDING_CURRENT" in a
 
 
 def identify_fact(a):
@@ -397,8 +397,10 @@ def protect(cond):
     """Rewrite fixed phrases so commas/'or'/'and' inside them are not mistaken for structure."""
     c = cond
     c = re.sub(r",?\s*which is (?:never|always) true", "", c)
-    c = re.sub(r",?\s*\b(?:not counting|excluding|without counting|not including) this one,?", " EXCLUDING_CURRENT ", c)
-    c = re.sub(r",?\s*\b(?:including|counting) this one,?", " INCLUDING_CURRENT ", c)
+    cur = r"(?:this one|this event|this \w+|the current (?:one|event|\w+))"
+    c = re.sub(r",?\s*\b(?:not counting|excluding|without counting|not including|leaving out) " + cur + ",?",
+               " EXCLUDING_CURRENT ", c)
+    c = re.sub(r",?\s*\b(?:including|counting|plus) " + cur + ",?", " INCLUDING_CURRENT ", c)
     c = re.sub(r",?\s*\bthis one (?:included|counts too|too),?", " INCLUDING_CURRENT ", c)
     c = c.replace("is missing or null", "IS_MISSING")
     c = re.sub(r"contains any of these,?\s*ignoring case:?", "CONTAINS_ANY", c)
