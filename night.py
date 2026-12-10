@@ -65,6 +65,7 @@ class Night:
                 # The expected answer is always ACK (Rule Language 1.8), so we never send 422: we use
                 # every rule that compiled in time and finish the rest in the background.
                 self.rules_gen += 1
+                self._bg = None  # an older ruleset's background compile is obsolete: payments must not wait on it
                 compiled, missing = await compile_ruleset(rules, budget)
                 self.ruleset = with_stand_ins(compiled, missing, rules, self.ruleset)
                 if missing:

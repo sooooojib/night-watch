@@ -128,12 +128,12 @@ def _facts_in(c):
 
 
 def windows_match(compiled, text):
-    """A feature with a window (f.senders_15m, f.out_sum_30m_inc) is only accepted if the rule text has
-    that number (not as Taka/days/times). Catches a compiler picking the wrong window (60 for "15 minutes")."""
+    """A feature with a window (f.senders_15m, f.out_sum_30m_inc) is only accepted if the rule text says that
+    many minutes ("15 minutes", "15 mins"). Catches a wrong window, e.g. "15 payments in 10 minutes" -> _15m."""
     low = text.lower()
     for fact in _facts_in(compiled["when"]):
         m = re.fullmatch(r"f\..*?_(\d+)m(?:_inc)?", fact)
-        if m and not re.search(rf"(?<![\d.,]){m.group(1)}(?![\d.,]?\d)(?!\s*(?:taka|days?|times?|percent|%|hours?))", low):
+        if m and not re.search(rf"(?<![\d.,]){m.group(1)}\s*-?\s*(?:minutes?|mins?)\b", low):
             return False
     return True
 
@@ -282,8 +282,8 @@ def current_ok(compiled, text):
     low = _unquoted(text).lower()
     facts = set(_walk(compiled["when"], [], [], [])[1])
     inc, exc = facts & _CURRENT_COUNTS, facts & _CURRENT_EXCLUDED
-    if _SAYS_EXCLUDED.search(low) and inc and not exc:
-        return False
+    if _SAYS_EXCLUDED.search(low) and inc and not _SAYS_INCLUDED.search(low):
+        return False  # checked per feature: another (excluding) feature in the rule must not hide the mismatch
     return not (_SAYS_INCLUDED.search(low) and exc and not inc)
 
 
@@ -389,6 +389,9 @@ async def _compile_missing(ruleset, budget, per_call=None):
             if parsed:
                 _cache[r["text"]] = parsed
         todo = [r for r in todo if r["text"] not in _cache]
+    now = time.monotonic()
+    todo = [r for r in todo if not (_failures.get(r["text"], (0, 0))[0] >= GIVE_UP_AFTER
+                                    and now - _failures[r["text"]][1] < 600)]
     if todo and budget > 0.3:
         key = frozenset(r["text"] for r in todo)
         fut = _inflight.get(key)
