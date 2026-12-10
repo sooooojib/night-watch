@@ -121,6 +121,9 @@ def validate_event(ev):
     for name in fields:
         if ev.get(name) is None:
             raise Invalid("MISSING_FIELD")
+    for name in ("customer", "counterparty", "merchant", "beneficiary", "config", "rules"):
+        if name in fields and not isinstance(ev[name], dict):
+            raise Invalid("INVALID_FIELD")  # e.g. a list or a number where an object belongs
     if ev["type"] == "TRANSFER" and "first_seen" not in ev["counterparty"]:
         raise Invalid("MISSING_FIELD")
     if ev["type"] == "SESSION_START":

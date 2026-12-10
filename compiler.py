@@ -100,7 +100,11 @@ def _check_condition(c, depth=0):
     if not _valid_fact(c.get("fact")) or c.get("op") not in OPERATORS:
         return False
     op, v = c["op"], c.get("value")
+    if op in ("gt", "gte", "lt", "lte") and not (isinstance(v, int) and not isinstance(v, bool)):
+        return False  # numeric comparisons take a whole number (Rule Language 1.4)
     if op in ("in", "not_in", "contains_any") and not isinstance(v, list):
+        return False
+    if op == "contains_any" and not all(isinstance(x, str) for x in v):
         return False
     return _enum_ok(c["fact"], op, v)
 
@@ -232,7 +236,9 @@ async def _compile_chunk(rules, deadline, offset):
         attempt += 1
         try:
             remaining = deadline - time.monotonic()
-            compiled = await _ask_llm(rules, target, timeout=max(0.5, min(PER_CALL_S, remaining)))
+            limit = max(0.5, min(PER_CALL_S, remaining))
+            # wait_for caps the whole call: httpx's timeout is per read, so a slow trickle could exceed it
+            compiled = await asyncio.wait_for(_ask_llm(rules, target, timeout=limit), timeout=limit)
             for r in rules:
                 _cache[r["text"]] = compiled[r["id"]]
             return
@@ -273,7 +279,7 @@ async def _compile_missing(ruleset, budget):
             if parsed:
                 _cache[r["text"]] = parsed
         todo = [r for r in todo if r["text"] not in _cache]
-    if todo:
+    if todo and budget > 0.3:
         key = frozenset(r["text"] for r in todo)
         fut = _inflight.get(key)
         if fut is None:
@@ -281,16 +287,17 @@ async def _compile_missing(ruleset, budget):
             _inflight[key] = fut
             fut.add_done_callback(lambda _f: _inflight.pop(key, None))
         try:
-            await asyncio.wait_for(asyncio.shield(fut), timeout=budget + 0.5)
+            await asyncio.wait_for(asyncio.shield(fut), timeout=budget)  # hard wall-clock cap
         except asyncio.TimeoutError:
             pass
 
 
-async def compile_ruleset(ruleset):
+async def compile_ruleset(ruleset, budget=None):
     """Spoken ruleset -> ({"default", "rules": [compiled rules, sorted]}, [ids not compiled yet]).
     Never fails: within the time budget we compile what we can; the caller ACKs and can finish
     the rest in the background with finish_ruleset()."""
-    await _compile_missing(ruleset, COMPILE_BUDGET_S)
+    budget = COMPILE_BUDGET_S if budget is None else min(budget, COMPILE_BUDGET_S)
+    await _compile_missing(ruleset, max(0.0, budget))
     return _build(ruleset)
 
 

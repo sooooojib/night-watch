@@ -3,7 +3,9 @@ import asyncio
 
 from compiler import compile_ruleset, finish_ruleset
 from features import compute_builtin, compute_feature, get_path
-from keywords import BUILTIN_FACTS, ECHO_FACTS, FEATURES, IN_TYPES, OUT_TYPES
+from keywords import BUILTIN_FACTS, ECHO_FACTS, EVENT_FIELDS, FEATURES, IN_TYPES, OUT_TYPES
+
+EVENT_FACTS = set(EVENT_FIELDS)
 from rules import facts_read, run_rules
 from validation import parse_ts
 
@@ -39,8 +41,9 @@ class Night:
         self.timer_seq = None
 
     # ------------------------------------------------------------------
-    async def process(self, ev):
-        """Process one valid, new event in its turn. Returns (status, body)."""
+    async def process(self, ev, budget=None):
+        """Process one valid, new event in its turn. Returns (status, body).
+        budget: seconds left for compiling (the 8 s limit counts from when the request arrived)."""
         etype = ev["type"]
         t = parse_ts(ev["ts"])
         try:
@@ -49,7 +52,7 @@ class Night:
                 # The expected answer is always ACK (Rule Language 1.8), so we never send 422: we use
                 # every rule that compiled in time and finish the rest in the background.
                 self.rules_gen += 1
-                self.ruleset, missing = await compile_ruleset(rules)
+                self.ruleset, missing = await compile_ruleset(rules, budget)
                 if missing:
                     print(f"[{self.session_id}] seq {ev['seq']} not compiled yet: {missing}", flush=True)
                     self._bg = asyncio.ensure_future(self._finish_rules(rules, self.rules_gen))
@@ -105,7 +108,7 @@ class Night:
                 return cache[name]
             if not isinstance(name, str):
                 v = None
-            elif name.startswith("event."):
+            elif name in EVENT_FACTS:  # undocumented event fields count as missing
                 v = get_path(ev, name[len("event."):])
             elif name in FEATURES:
                 v = compute_feature(name, ev, t, self.history)

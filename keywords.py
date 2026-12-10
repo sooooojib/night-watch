@@ -95,7 +95,7 @@ def _is_int(v):
     return isinstance(v, int) and not isinstance(v, bool)
 
 
-# Event fields a rule may read (event.<path>); any other event.* path is still read from the event.
+# Event fields a rule may read (event.<path>). Any other event.* path is not in the keyword table -> missing.
 EVENT_FIELDS = [
     "event.type", "event.amount", "event.account_id", "event.customer.id", "event.customer.segment",
     "event.customer.age_band", "event.customer.account_age_days", "event.customer.last_active_days",

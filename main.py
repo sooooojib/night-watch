@@ -6,13 +6,15 @@ so a night's state is only ever touched by one event at a time.
 """
 import asyncio
 import json
+import time
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from compiler import COMPILE_BUDGET_S
 from keywords import MONEY_TYPES
 from night import Night
-from validation import Invalid, validate_event
+from validation import SCHEMA, Invalid, validate_event
 
 app = FastAPI(title="Night Watch")
 nights = {}  # session_id -> Night
@@ -28,8 +30,18 @@ def error(code, status=400):
 
 
 def payload_key(ev):
-    """What makes two deliveries 'the same event'. received_at is network noise, so it is ignored."""
-    return json.dumps({k: v for k, v in ev.items() if k != "received_at"}, sort_keys=True, ensure_ascii=False)
+    """What makes two deliveries 'the same event': the documented fields of its type. received_at is
+    network noise and undocumented fields must be ignored (Problem Statement 7.2), so neither counts."""
+    out = {k: ev.get(k) for k in ("session_id", "seq", "type", "ts")}
+    for name, check in SCHEMA[ev["type"]].items():
+        v = ev.get(name)
+        if isinstance(check, dict) and isinstance(v, dict):
+            keep = set(check) | ({"first_seen"} if name == "counterparty" else set())
+            v = {k: v.get(k) for k in sorted(keep)}
+        out[name] = v
+    if ev["type"] in ("TRANSFER", "MFS_CASHOUT"):
+        out["memo"] = ev.get("memo")
+    return json.dumps(out, sort_keys=True, ensure_ascii=False)
 
 
 @app.post("/decide")
@@ -79,8 +91,10 @@ async def decide(request: Request):
         return error("STALE_SEQ", 409)  # the night already moved past this seq without it
 
     fut = asyncio.get_running_loop().create_future()
-    night.pending[seq] = (ev, key, fut)
-    await pump(night)
+    night.pending[seq] = (ev, key, fut, time.monotonic())
+    # The pump runs on its own, so this request is answered as soon as ITS event is done,
+    # not after every later event the pump goes on to process.
+    asyncio.ensure_future(pump(night))
     status, body = await asyncio.shield(fut)
     return JSONResponse(body, status_code=status)
 
@@ -93,9 +107,10 @@ async def pump(night):
     try:
         while night.next_seq in night.pending:
             seq = night.next_seq
-            ev, key, fut = night.pending[seq]
+            ev, key, fut, arrived = night.pending[seq]
             try:
-                status, body = await night.process(ev)
+                budget = COMPILE_BUDGET_S - (time.monotonic() - arrived)  # time spent queued counts too
+                status, body = await night.process(ev, budget)
             except Exception as e:  # never leave a request hanging
                 print(f"[{night.session_id}] seq {seq} crashed: {e!r}", flush=True)
                 status, body = 500, {"error": "INTERNAL"}

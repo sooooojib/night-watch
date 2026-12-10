@@ -349,7 +349,8 @@ def parse_atom(a, ctx):
     if re.search(EXPLICIT, a):
         return _generic_atom(a, ctx)
     # Special whole-phrase facts
-    if re.search(r"(a |to a )?payee (they|this customer|the customer) (has |have )?never paid before|new payee", a):
+    if re.search(r"(a |to a )?payee (they|this customer|the customer) (has |have )?never paid before|new payee", a) \
+            and window(a) is None and not re.search(r"\bsum\b|\btotal\b|added up|combined|amount", a):
         neg = "not the case" in a
         return {"fact": "counterparty.is_new", "op": "eq", "value": not neg}
     m = re.search(r"\bsent by (npsb|beftn|rtgs|internal)\b|\bover (npsb|beftn|rtgs)\b", a)
@@ -418,11 +419,12 @@ def parse_rule(text):
         quotes = []
 
         def keep_quote(m):
-            quotes.append(m.group(1))
+            quotes.append(m.group(1) if m.group(1) is not None else m.group(2))
             return f"q{len(quotes) - 1}"
 
-        t = text.replace("“", '"').replace("”", '"').replace("’", "'")
-        t = re.sub(r'"([^"]*)"', keep_quote, t)
+        # Take quoted values out first, exactly as written (a curly apostrophe inside a name must stay).
+        t = re.sub(r'"([^"]*)"|“([^”]*)”', lambda m: keep_quote(m), text)
+        t = t.replace("’", "'")
         low = t.lower()
         then, stop = parse_outcome(low)
         cond = condition_text(low)
