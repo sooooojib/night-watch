@@ -1,9 +1,10 @@
 """Compiling a spoken ruleset into executable rules with an LLM (OpenAI-compatible chat API).
 
 Configuration (environment variables):
-  LLM_API_KEY   API key (falls back to GEMINI_API_KEY)
-  LLM_BASE_URL  OpenAI-compatible base URL (default: Google Gemini's OpenAI endpoint)
-  LLM_MODELS    comma-separated models, tried in order (each has its own rate-limit quota)
+  GEMINI_API_KEY (or LLM_API_KEY)  primary provider key
+  LLM_BASE_URL  OpenAI-compatible base URL of the primary (default: Google Gemini's OpenAI endpoint)
+  LLM_MODELS    comma-separated primary models, tried in order (each has its own rate-limit quota)
+  GROQ_API_KEY  optional backup provider (Groq, OpenAI-compatible); GROQ_MODELS to choose its models
 """
 import asyncio
 import json
@@ -23,6 +24,17 @@ MODELS = [m.strip() for m in os.environ.get(
     "LLM_MODELS",
     "gemini-3.6-flash,gemini-3.5-flash,gemini-3-flash-preview,gemini-3.8-flash,gemini-3.7-flash,"
     "gemini-flash-latest,gemini-3.5-flash-lite,gemini-flash-lite-latest,gemini-3.1-flash-lite").split(",") if m.strip()]
+GROQ_KEY = os.environ.get("GROQ_API_KEY", "")
+GROQ_URL = "https://api.groq.com/openai/v1"
+GROQ_MODELS = [m.strip() for m in os.environ.get(
+    "GROQ_MODELS", "openai/gpt-oss-120b,llama-3.3-70b-versatile").split(",") if m.strip()]
+
+# Every (base_url, key, model) we may ask, best first: the two best primary models, then the backup
+# provider, then the remaining primary models.
+_primary = [(BASE_URL, API_KEY, m) for m in MODELS] if API_KEY else []
+_backup = [(GROQ_URL, GROQ_KEY, m) for m in GROQ_MODELS] if GROQ_KEY else []
+TARGETS = _primary[:2] + _backup + _primary[2:]
+
 COMPILE_BUDGET_S = float(os.environ.get("COMPILE_BUDGET_S", "6.5"))  # must stay under the 8 s limit
 
 _cache = {}      # rule text -> compiled {"when", "then", "stop"}
@@ -85,10 +97,11 @@ def _parse_json(text):
 # ---------------------------------------------------------------------------
 # Calling the LLM
 # ---------------------------------------------------------------------------
-async def _ask_llm(rules, model, timeout):
+async def _ask_llm(rules, target, timeout):
     """rules: list of {"id", "text"}. Returns {id: compiled} or raises."""
     user = "Compile these rules. Return {\"rules\": [...]} with one entry per id.\n" + json.dumps(
         [{"id": r["id"], "text": r["text"]} for r in rules], ensure_ascii=False)
+    base_url, key, model = target
     body = {
         "model": model,
         "temperature": 0,
@@ -96,10 +109,10 @@ async def _ask_llm(rules, model, timeout):
         "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user}],
     }
     effort = os.environ.get("LLM_REASONING", "low")
-    if effort and model.startswith("gemini") and "lite" not in model:
+    if effort and model.startswith("gemini") and "lite" not in model and "googleapis" in base_url:
         body["reasoning_effort"] = effort
-    resp = await _http().post(f"{BASE_URL}/chat/completions", json=body, timeout=timeout,
-                              headers={"Authorization": f"Bearer {API_KEY}"})
+    resp = await _http().post(f"{base_url}/chat/completions", json=body, timeout=timeout,
+                              headers={"Authorization": f"Bearer {key}"})
     resp.raise_for_status()
     content = resp.json()["choices"][0]["message"]["content"]
     out = _parse_json(content)
@@ -147,26 +160,27 @@ async def _compile_chunk(rules, deadline, offset):
     if the parser is unsure too, keep trying models until the budget runs out."""
     last_err = None
     attempt = 0
-    parser_tried = not API_KEY
+    parser_tried = not TARGETS
     if parser_tried and _try_parser(rules):
         return
     while time.monotonic() < deadline - 0.3:
-        model = MODELS[attempt % len(MODELS)]
+        target = TARGETS[attempt % len(TARGETS)]
+        model = target[2]
         attempt += 1
         try:
             remaining = deadline - time.monotonic()
-            compiled = await _ask_llm(rules, model, timeout=max(0.5, min(PER_CALL_S, remaining)))
+            compiled = await _ask_llm(rules, target, timeout=max(0.5, min(PER_CALL_S, remaining)))
             for r in rules:
                 _cache[r["text"]] = compiled[r["id"]]
             return
         except Exception as e:  # rate limit, busy, timeout, bad output -> next model
             last_err = e
             print(f"[compile] {model} failed: {type(e).__name__}: {str(e)[:120]}", flush=True)
-        if attempt >= len(MODELS) and not parser_tried:
+        if attempt >= len(TARGETS) and not parser_tried:
             parser_tried = True
             if _try_parser(rules):
                 return
-        if attempt % len(MODELS) == 0:
+        if attempt % len(TARGETS) == 0:
             await asyncio.sleep(0.2)  # every model refused: brief pause before another round
     if not parser_tried and _try_parser(rules):
         return
