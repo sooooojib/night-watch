@@ -15,7 +15,7 @@ import time
 
 import httpx
 
-from keywords import DECISIONS, OPERATORS, REASONS
+from keywords import BUILTIN_FACTS, DECISIONS, EVENT_FIELDS, FEATURES, OPERATORS, REASONS
 from prompt import SYSTEM_PROMPT
 from rule_parser import parse_rule
 
@@ -188,12 +188,12 @@ async def _ask_llm(rules, target, timeout):
 CHUNK = int(os.environ.get("COMPILE_CHUNK", "2"))  # rules per LLM request; chunks run in parallel
 
 
-async def _compile_texts(rules, budget):
+async def _compile_texts(rules, budget, per_call=None):
     """Compile uncached rules: split into small chunks compiled in parallel (faster than one big request).
     Never raises: rules that could not be compiled in time are simply not in the cache."""
     deadline = time.monotonic() + budget
     chunks = [rules[i:i + CHUNK] for i in range(0, len(rules), CHUNK)]
-    results = await asyncio.gather(*(_compile_chunk(c, deadline, k) for k, c in enumerate(chunks)),
+    results = await asyncio.gather(*(_compile_chunk(c, deadline, k, per_call) for k, c in enumerate(chunks)),
                                    return_exceptions=True)
     for r in results:
         if isinstance(r, Exception):
@@ -201,12 +201,99 @@ async def _compile_texts(rules, budget):
 
 
 PER_CALL_S = float(os.environ.get("COMPILE_PER_CALL_S", "6.0"))  # one slow model must not eat the budget
+# In the background nothing waits on the 8 s limit: a call may take longer, else an LLM that needs more than
+# PER_CALL_S per answer (it happens on a busy evening) could never compile a rule, and the rule would be given up.
+BACKGROUND_PER_CALL_S = float(os.environ.get("COMPILE_BACKGROUND_PER_CALL_S", "12"))
+
+
+def _walk(c, groups, facts, values):
+    """Collect group kinds ("all"/"any"), facts and values of a condition tree."""
+    if isinstance(c, dict):
+        for g in ("all", "any"):
+            if g in c:
+                groups.append(g)
+                for k in c[g] or []:
+                    _walk(k, groups, facts, values)
+        if "not" in c:
+            _walk(c["not"], groups, facts, values)
+        if "fact" in c:
+            facts.append(c["fact"])
+            v = c.get("value")
+            values.extend(v if isinstance(v, list) else [v])
+    return groups, facts, values
+
+
+_IMPLIED = {"f.small_card_10m": (100,), "f.dev_big_60m": (10000,)}  # amount limits built into these features
+
+
+def _unquoted(text):
+    t = text.replace("“", '"').replace("”", '"')
+    t = re.sub(r"(?<=\d),(?=\d{3}\b)", "", t)  # "100,000" -> "100000"
+    return re.sub(r'"[^"]*"', " ", t)          # quoted values are strings: their words and digits don't count
+
+
+def nesting_ok(compiled, text):
+    """Every 'either' / 'any one of these' needs its own any-group and every 'both' / 'all of these' its own
+    all-group. Catches nested groups flattened into one ("any one of these: both A and B; both C and D")."""
+    low = _unquoted(text).lower()
+    groups = _walk(compiled["when"], [], [], [])[0]
+    return (groups.count("any") >= len(re.findall(r"\beither\b|\bany one of these\b", low))
+            and groups.count("all") >= len(re.findall(r"\bboth\b|\ball of these\b", low)))
+
+
+def literals_ok(compiled, text):
+    """Every number and every 'false' the text says must appear in the compiled rule. Catches dropped conditions
+    and typed values read as something else ("equals the number 1" compiled to true)."""
+    bare = re.sub(r"which is (?:never|always) true", " ", _unquoted(text))
+    _, facts, values = _walk(compiled["when"], [], [], [])
+    used = set()
+    for v in values:
+        if isinstance(v, int) and not isinstance(v, bool):
+            used.add(v)
+        elif isinstance(v, str):
+            used.update(int(x) for x in re.findall(r"\d+", v))
+    for f in facts:
+        m = re.fullmatch(r"f\..*?_(\d+)m(?:_inc)?", f) if isinstance(f, str) else None
+        if m:
+            used.add(int(m.group(1)))
+        used.update(_IMPLIED.get(f, ()))
+    undefined = any(not (f in EVENT_FIELDS or f in BUILTIN_FACTS or f in FEATURES) for f in facts)
+    for m in re.finditer(r"(?<![\w.-])(-?\d+)(?![\w.])", bare):
+        if int(m.group(1)) in used:
+            continue
+        if undefined and re.match(r"\s*minutes?\b", bare[m.end():]):
+            continue  # the window of a quantity the keyword table doesn't have: it reads as missing
+        return False
+    return not (re.search(r"\bfalse\b", bare, re.I) and not any(v is False for v in values))
+
+
+_CURRENT_COUNTS = {n for n, f in FEATURES.items() if f.get("kind") in ("count", "sum", "max", "distinct") and f.get("inc")}
+_CURRENT_EXCLUDED = {n for n, f in FEATURES.items()
+                     if f.get("kind") in ("count", "sum", "max", "distinct") and not f.get("inc")}
+_SAYS_EXCLUDED = re.compile(r"\b(?:not counting|excluding|without counting|not including|leaving out) (?:this|the current)\b")
+_SAYS_INCLUDED = re.compile(r"\b(?<!not )(?<!without )(?:including|counting|plus) (?:this|the current)\b"
+                            r"|\bthis (?:one|event|\w+) (?:included|counts too)\b")
+
+
+def current_ok(compiled, text):
+    """'Not counting this payment' needs a feature where the current event does not count (and 'this payment
+    included' one where it does): f.card_max_120m counts it, so 'not counting this one' over 120 minutes has no
+    keyword at all. Only refuses when no feature of the rule fits what the text says."""
+    low = _unquoted(text).lower()
+    facts = set(_walk(compiled["when"], [], [], [])[1])
+    inc, exc = facts & _CURRENT_COUNTS, facts & _CURRENT_EXCLUDED
+    if _SAYS_EXCLUDED.search(low) and inc and not exc:
+        return False
+    return not (_SAYS_INCLUDED.search(low) and exc and not inc)
 
 
 def _parse_checked(text):
-    """The hand-written parser's answer, or None if it is unsure or its windows don't match the text."""
+    """The hand-written parser's answer, or None if it is unsure or its answer fails a check against the text
+    (windows, nesting, numbers, current event): with parser_first nobody double-checks it, so it must decline, not guess."""
     parsed = parse_rule(text)
-    return parsed if parsed and windows_match(parsed, text) else None
+    ok = (parsed and windows_match(parsed, text) and nesting_ok(parsed, text) and literals_ok(parsed, text)
+          and current_ok(parsed, text))
+    return parsed if ok else None
 
 
 def _try_parser(rules):
@@ -232,7 +319,7 @@ def _available_targets():
     return [t for t in TARGETS if _cooldown.get((t[0], t[2]), 0) <= now]
 
 
-async def _compile_chunk(rules, deadline, offset):
+async def _compile_chunk(rules, deadline, offset, per_call=None):
     """Try models in order (best first), at most MAX_ROUNDS passes. After one full pass of failures use
     the parser; if the parser is unsure too, keep trying models until the rounds or the budget run out."""
     last_err = None
@@ -255,7 +342,7 @@ async def _compile_chunk(rules, deadline, offset):
             continue
         try:
             remaining = deadline - time.monotonic()
-            limit = max(0.5, min(PER_CALL_S, remaining))
+            limit = max(0.5, min(per_call or PER_CALL_S, remaining))
             # wait_for caps the whole call: httpx's timeout is per read, so a slow trickle could exceed it
             compiled = await asyncio.wait_for(_ask_llm(rules, target, timeout=limit), timeout=limit)
             for r in rules:
@@ -291,7 +378,7 @@ def _build(ruleset):
     return {"default": ruleset["default"], "rules": compiled}, missing
 
 
-async def _compile_missing(ruleset, budget):
+async def _compile_missing(ruleset, budget, per_call=None):
     enabled = [r for r in ruleset.get("rules", []) if r.get("enabled")]
     todo = [r for r in enabled if r["text"] not in _cache]
     if todo and COMPILE_MODE == "parser_first":
@@ -306,7 +393,7 @@ async def _compile_missing(ruleset, budget):
         key = frozenset(r["text"] for r in todo)
         fut = _inflight.get(key)
         if fut is None:
-            fut = asyncio.ensure_future(_compile_texts(todo, budget))
+            fut = asyncio.ensure_future(_compile_texts(todo, budget, per_call))
             _inflight[key] = fut
             fut.add_done_callback(lambda _f: _inflight.pop(key, None))
         try:
@@ -334,7 +421,7 @@ async def finish_ruleset(ruleset):
     for _ in range(2):  # a couple of tries only: the free LLM quota must last the whole judging window
         if time.monotonic() >= end - 1:
             break
-        await _compile_missing(ruleset, min(COMPILE_BUDGET_S * 2, end - time.monotonic()))
+        await _compile_missing(ruleset, min(COMPILE_BUDGET_S * 2, end - time.monotonic()), BACKGROUND_PER_CALL_S)
         built, missing = _build(ruleset)
         if not missing:
             return built
